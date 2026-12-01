@@ -1,53 +1,22 @@
 /**
- * Procedural Web Audio Cozy Christmas Sound Engine
- * Zero external audio assets needed:
- * - Soft lo-fi Christmas music-box melody loop (celesta/bell synthesis)
+ * Cozy Christmas Sound Engine
+ * - Bundled Christmas playlist from public/audio (looped through Web Audio)
  * - Gentle crackling fireplace hearth ambience (filtered noise + warm wood pops)
  * - Tactile procedural SFX (chime, sparkle, paper rustle, pop, camera shutter)
  */
-
-// Cozy waltz-like holiday music-box melody (frequencies in Hz, null = rest)
-// Warm F-major / C-major nostalgic music-box lullaby
-const MUSIC_BOX_NOTES: Array<{ freq: number; harmony?: number; dur: number }> = [
-  { freq: 523.25, harmony: 261.63, dur: 0.65 }, // C5
-  { freq: 587.33, dur: 0.35 },                  // D5
-  { freq: 523.25, dur: 0.55 },                  // C5
-  { freq: 440.0, harmony: 220.0, dur: 0.95 },   // A4
-  { freq: 523.25, harmony: 261.63, dur: 0.65 }, // C5
-  { freq: 587.33, dur: 0.35 },                  // D5
-  { freq: 523.25, dur: 0.55 },                  // C5
-  { freq: 440.0, harmony: 174.61, dur: 0.95 },  // A4
-  { freq: 698.46, harmony: 349.23, dur: 0.7 },  // F5
-  { freq: 698.46, dur: 0.45 },                  // F5
-  { freq: 587.33, harmony: 293.66, dur: 0.9 },  // D5
-  { freq: 659.25, harmony: 329.63, dur: 0.7 },  // E5
-  { freq: 659.25, dur: 0.45 },                  // E5
-  { freq: 523.25, harmony: 261.63, dur: 0.95 }, // C5
-  { freq: 587.33, harmony: 233.08, dur: 0.65 }, // D5
-  { freq: 587.33, dur: 0.4 },                   // D5
-  { freq: 698.46, dur: 0.5 },                   // F5
-  { freq: 659.25, dur: 0.45 },                  // E5
-  { freq: 587.33, dur: 0.5 },                   // D5
-  { freq: 523.25, harmony: 261.63, dur: 0.6 },  // C5
-  { freq: 587.33, dur: 0.4 },                   // D5
-  { freq: 523.25, dur: 0.5 },                   // C5
-  { freq: 440.0, harmony: 174.61, dur: 1.15 },  // A4
-  { freq: 392.0, harmony: 196.0, dur: 0.75 },   // G4
-  { freq: 440.0, dur: 0.5 },                    // A4
-  { freq: 523.25, harmony: 174.61, dur: 1.4 },  // C5 (warm resolve)
-];
 
 class CozySoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private ambientGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
+  private musicGain: GainNode | null = null;
+  private musicAudio: HTMLAudioElement | null = null;
+  private musicSource: MediaElementAudioSourceNode | null = null;
 
   private muted = false;
   private initialized = false;
-  private musicTimer: number | null = null;
   private crackleTimer: number | null = null;
-  private noteIndex = 0;
 
   /** Lazily unlock Web Audio API on first user pointer/keyboard gesture */
   public unlock(): void {
@@ -55,6 +24,7 @@ class CozySoundEngine {
       if (this.ctx && this.ctx.state === 'suspended') {
         this.ctx.resume().catch(() => {});
       }
+      this.ensurePlaylistPlaying();
       return;
     }
 
@@ -76,9 +46,13 @@ class CozySoundEngine {
       this.sfxGain.gain.value = 0.85;
       this.sfxGain.connect(this.masterGain);
 
+      this.musicGain = this.ctx.createGain();
+      this.musicGain.gain.value = 0.38;
+      this.musicGain.connect(this.masterGain);
+
       this.initialized = true;
       this.startFireplaceAmbience();
-      this.startMusicBoxLoop();
+      this.startPlaylistMusic();
     } catch {
       // Gracefully stay silent if browser blocks audio
     }
@@ -93,6 +67,7 @@ class CozySoundEngine {
     if (!this.initialized && !mute) {
       this.unlock();
     }
+    if (!mute) this.ensurePlaylistPlaying();
     if (this.ctx && this.masterGain) {
       const now = this.ctx.currentTime;
       this.masterGain.gain.cancelScheduledValues(now);
@@ -176,61 +151,32 @@ class CozySoundEngine {
     src.start(now);
   }
 
-  private startMusicBoxLoop(): void {
-    const playNext = () => {
-      if (!this.ctx || !this.ambientGain) return;
-      const step = MUSIC_BOX_NOTES[this.noteIndex % MUSIC_BOX_NOTES.length];
-      this.noteIndex += 1;
+  private startPlaylistMusic(): void {
+    if (!this.ctx || !this.musicGain || this.musicAudio) return;
 
-      if (!this.muted && this.ctx.state === 'running') {
-        this.playMusicBoxTone(step.freq, 0.085, 1.5);
-        if (step.harmony) {
-          this.playMusicBoxTone(step.harmony, 0.045, 1.9);
-        }
-      }
-      this.musicTimer = window.setTimeout(playNext, step.dur * 1000);
-    };
+    try {
+      const audio = new Audio(`${import.meta.env.BASE_URL}audio/christmas-playlist.mp3`);
+      audio.loop = true;
+      audio.preload = 'auto';
+      this.musicAudio = audio;
 
-    this.musicTimer = window.setTimeout(playNext, 500);
+      // Route the playlist through the shared master gain so the mute button
+      // fades it together with the fireplace ambience and sound effects.
+      this.musicSource = this.ctx.createMediaElementSource(audio);
+      this.musicSource.connect(this.musicGain);
+
+      this.ensurePlaylistPlaying();
+    } catch {
+      // If the browser cannot create a media source, keep the room silent.
+    }
   }
 
-  private playMusicBoxTone(freq: number, volume: number, decaySec: number): void {
-    if (!this.ctx || !this.ambientGain) return;
-    const now = this.ctx.currentTime;
-
-    const osc = this.ctx.createOscillator();
-    const overtone = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    const overtoneGain = this.ctx.createGain();
-    const filter = this.ctx.createBiquadFilter();
-
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(freq, now);
-
-    overtone.type = 'triangle';
-    overtone.frequency.setValueAtTime(freq * 2, now);
-
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(2400, now);
-
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(volume, now + 0.014);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + decaySec);
-
-    overtoneGain.gain.setValueAtTime(0.0001, now);
-    overtoneGain.gain.linearRampToValueAtTime(volume * 0.22, now + 0.008);
-    overtoneGain.gain.exponentialRampToValueAtTime(0.0001, now + decaySec * 0.45);
-
-    osc.connect(gain);
-    overtone.connect(overtoneGain);
-    gain.connect(filter);
-    overtoneGain.connect(filter);
-    filter.connect(this.ambientGain);
-
-    osc.start(now);
-    overtone.start(now);
-    osc.stop(now + decaySec + 0.05);
-    overtone.stop(now + decaySec + 0.05);
+  private ensurePlaylistPlaying(): void {
+    const audio = this.musicAudio;
+    if (!audio || !audio.paused) return;
+    void audio.play().catch(() => {
+      // Autoplay can stay blocked until the next user gesture; unlock retries.
+    });
   }
 
   /** Gentle magical bell chime when placing an ornament */
@@ -387,8 +333,14 @@ class CozySoundEngine {
   }
 
   public dispose(): void {
-    if (this.musicTimer) window.clearTimeout(this.musicTimer);
     if (this.crackleTimer) window.clearTimeout(this.crackleTimer);
+    if (this.musicAudio) {
+      this.musicAudio.pause();
+      this.musicAudio.src = '';
+      this.musicAudio = null;
+    }
+    this.musicSource?.disconnect();
+    this.musicSource = null;
   }
 }
 

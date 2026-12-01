@@ -721,9 +721,12 @@ export class RoomSyncService {
   /* ------------------------------------------------------------------ */
 
   public updateRoomState(state: RoomState, opts?: { live?: boolean }): void {
-    const stamped: RoomState = { ...state, updatedAt: Date.now() };
+    // Lamport-style timestamp: always move forward, even if the two phones' clocks
+    // disagree, so a device with a slow clock can never have its edits ignored.
+    const timestamp = Math.max(Date.now(), this.lastStateTimestamp + 1);
+    const stamped: RoomState = { ...state, updatedAt: timestamp };
     this.currentRoomState = stamped;
-    this.lastStateTimestamp = stamped.updatedAt;
+    this.lastStateTimestamp = timestamp;
 
     if (this.backend === 'firebase' && this.fbDb && this.fbApi) {
       this.fbApi

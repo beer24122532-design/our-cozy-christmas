@@ -94,7 +94,9 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<TabId>('ornaments');
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
-  const [muted, setMuted] = useState<boolean>(false);
+  const [muted, setMuted] = useState<boolean>(() => soundEngine.isMuted());
+  const [musicVolume, setMusicVolume] = useState<number>(() => soundEngine.getMusicVolume());
+  const [showVolumePopover, setShowVolumePopover] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Modals & Popovers
@@ -124,8 +126,46 @@ export default function App() {
 
   const lastCursorSentRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
+  const volumePopoverTimerRef = useRef<number | null>(null);
   const photoTargetIdRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const bumpVolumePopover = useCallback(() => {
+    setShowVolumePopover(true);
+    setShowSettingsMenu(false);
+    if (volumePopoverTimerRef.current) window.clearTimeout(volumePopoverTimerRef.current);
+    volumePopoverTimerRef.current = window.setTimeout(() => {
+      setShowVolumePopover(false);
+    }, 2800);
+  }, []);
+
+  const handleSetMusicVolume = useCallback(
+    (nextVol: number, showPopover = true) => {
+      const applied = soundEngine.setMusicVolume(nextVol);
+      setMusicVolume(applied);
+      setMuted(soundEngine.isMuted());
+      if (showPopover) bumpVolumePopover();
+    },
+    [bumpVolumePopover]
+  );
+
+  const handleAdjustMusicVolume = useCallback(
+    (delta: number) => {
+      soundEngine.playPop(delta < 0 ? 520 : 660);
+      const applied = soundEngine.adjustMusicVolume(delta);
+      setMusicVolume(applied);
+      setMuted(soundEngine.isMuted());
+      bumpVolumePopover();
+    },
+    [bumpVolumePopover]
+  );
+
+  const handleToggleMute = useCallback(() => {
+    const nextMuted = soundEngine.toggleMute();
+    setMuted(nextMuted);
+    setMusicVolume(soundEngine.getMusicVolume());
+    bumpVolumePopover();
+  }, [bumpVolumePopover]);
 
   // Unlock cozy Web Audio on first user interaction anywhere in the app
   useEffect(() => {
@@ -654,7 +694,7 @@ export default function App() {
             {/* Left: Current User Badge */}
             <div className="flex items-center gap-1.5 min-w-0">
               <span
-                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border-2 border-espresso shadow-sketch-sm truncate max-w-[125px] sm:max-w-[180px]"
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border-2 border-espresso shadow-sketch-sm truncate max-w-[98px] sm:max-w-[175px]"
                 style={{ backgroundColor: myBadgeColor.bg, color: myBadgeColor.text }}
               >
                 <span className="truncate">{myPlayer?.name || 'คุณ'}</span>
@@ -667,11 +707,11 @@ export default function App() {
               )}
             </div>
 
-            {/* Right: Partner Status + Audio + Polaroid + Settings */}
+            {/* Right: Partner Status + Audio Volume Pill + Polaroid + Settings */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
               {activePartner ? (
                 <span
-                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border-2 border-espresso shadow-sketch-sm max-w-[148px] sm:max-w-[200px]"
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border-2 border-espresso shadow-sketch-sm max-w-[115px] sm:max-w-[195px]"
                   style={{
                     backgroundColor: partnerBadgeColor.bg,
                     color: partnerBadgeColor.text,
@@ -679,30 +719,92 @@ export default function App() {
                 >
                   <span className="truncate">{activePartner.name}</span>
                   <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 border border-espresso shrink-0" />
-                  <span className="hidden xs:inline sm:inline">ออนไลน์</span>
+                  <span className="hidden sm:inline">ออนไลน์</span>
                 </span>
               ) : (
                 <button
                   type="button"
-                  onClick={() => setShowSettingsMenu((s) => !s)}
+                  onClick={() => {
+                    setShowVolumePopover(false);
+                    setShowSettingsMenu((s) => !s);
+                  }}
                   title="คลิกเพื่อเปิดโหมดจำลองแฟนหรือดูรหัสห้อง"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-cream-200 border-2 border-espresso/80 text-espresso-soft hover:bg-fairy-gold/40 transition-colors"
+                  className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-0.5 rounded-full bg-cream-200 border-2 border-espresso/80 text-espresso-soft hover:bg-fairy-gold/40 transition-colors"
                 >
-                  <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
-                  <span className="truncate">รอแฟนเข้าห้อง...</span>
+                  <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                  <span className="truncate">
+                    <span className="sm:hidden">รอแฟน...</span>
+                    <span className="hidden sm:inline">รอแฟนเข้าห้อง...</span>
+                  </span>
                 </button>
               )}
 
-              {/* Audio Mute / Unmute */}
-              <button
-                type="button"
-                aria-label={muted ? 'เปิดเสียงเพลง' : 'ปิดเสียงเพลง'}
-                title={muted ? 'เปิดเสียงเพลงและเตาผิง' : 'ปิดเสียง'}
-                onClick={() => setMuted(soundEngine.toggleMute())}
-                className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full bg-cream-50 hover:bg-fairy-gold/50 border-2 border-espresso shadow-sketch-sm active:translate-y-0.5"
-              >
-                <SoundIcon muted={muted} className="w-4 h-4" />
-              </button>
+              {/* Audio Volume Down / Mute / Volume Up Pill */}
+              <div className="relative flex items-center h-7 sm:h-8 rounded-full bg-cream-50 border-2 border-espresso shadow-sketch-sm">
+                <button
+                  type="button"
+                  aria-label="ลดเสียงเพลง"
+                  title="ลดเสียงเพลง (-10%)"
+                  disabled={!muted && musicVolume <= 0}
+                  onClick={() => handleAdjustMusicVolume(-0.1)}
+                  className="w-6 sm:w-7 h-full flex items-center justify-center rounded-l-full hover:bg-fairy-gold/50 active:bg-fairy-gold/80 disabled:opacity-35 text-espresso font-bold text-sm leading-none select-none transition-colors"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  aria-label={muted ? 'เปิดเสียงเพลง' : 'ปิดเสียงเพลง'}
+                  title={
+                    muted
+                      ? 'เปิดเสียงเพลงและเตาผิง'
+                      : `เสียงเพลง ${Math.round(musicVolume * 100)}% (แตะเพื่อปิดเสียง)`
+                  }
+                  onClick={handleToggleMute}
+                  className="w-7 sm:w-8 h-full flex items-center justify-center border-x-[1.5px] border-espresso/25 hover:bg-fairy-gold/50 active:bg-fairy-gold/80 transition-colors"
+                >
+                  <SoundIcon muted={muted} volume={musicVolume} className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="เพิ่มเสียงเพลง"
+                  title="เพิ่มเสียงเพลง (+10%)"
+                  disabled={!muted && musicVolume >= 1}
+                  onClick={() => handleAdjustMusicVolume(0.1)}
+                  className="w-6 sm:w-7 h-full flex items-center justify-center rounded-r-full hover:bg-fairy-gold/50 active:bg-fairy-gold/80 disabled:opacity-35 text-espresso font-bold text-sm leading-none select-none transition-colors"
+                >
+                  +
+                </button>
+
+                {/* Floating Mini Volume Slider Popover */}
+                <AnimatePresence>
+                  {showVolumePopover && (
+                    <motion.div
+                      initial={{ opacity: 0, y: -6, scale: 0.95 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: -4, scale: 0.95 }}
+                      onPointerDown={bumpVolumePopover}
+                      className="absolute right-0 top-9 sm:top-10 z-50 w-48 sketch-card paper-grain p-2.5 space-y-1.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-espresso">🎵 เสียงเพลง</span>
+                        <span className="px-2 py-0.5 rounded-full bg-fairy-gold/60 border border-espresso text-[10px] font-bold text-espresso">
+                          {muted ? 'ปิดเสียง' : `${Math.round(musicVolume * 100)}%`}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="ปรับระดับเสียงเพลง"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={muted ? 0 : Math.round(musicVolume * 100)}
+                        onChange={(e) => handleSetMusicVolume(Number(e.target.value) / 100, true)}
+                        className="w-full h-2 accent-crimson cursor-pointer"
+                      />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
 
               {/* Polaroid Snapshot */}
               <button
@@ -711,6 +813,7 @@ export default function App() {
                 title="ถ่ายภาพโพลารอยด์เก็บไว้แชร์ 📸"
                 onClick={() => {
                   soundEngine.playCameraShutter();
+                  setShowVolumePopover(false);
                   setSelectedItemId(null);
                   setShowPolaroidExport(true);
                 }}
@@ -723,8 +826,11 @@ export default function App() {
               <button
                 type="button"
                 aria-label="ตั้งค่าห้อง"
-                title="ตั้งค่าห้อง • โหมดจำลองแฟน • เคลียร์ห้อง"
-                onClick={() => setShowSettingsMenu((s) => !s)}
+                title="ตั้งค่าห้อง • ระดับเสียง • โหมดจำลองแฟน • เคลียร์ห้อง"
+                onClick={() => {
+                  setShowVolumePopover(false);
+                  setShowSettingsMenu((s) => !s);
+                }}
                 className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full border-2 border-espresso shadow-sketch-sm active:translate-y-0.5 ${
                   demoMode ? 'bg-partner-love/70' : 'bg-cream-50 hover:bg-cream-200'
                 }`}
@@ -758,6 +864,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 soundEngine.playPaperRustle();
+                setShowVolumePopover(false);
                 setSelectedItemId(null);
                 setShowCardComposer(true);
               }}
@@ -802,6 +909,56 @@ export default function App() {
               >
                 🔗 คัดลอกลิงก์ชวนแฟน
               </button>
+
+              {/* Music Volume Control inside Settings */}
+              <div className="p-2 rounded-xl bg-cream-50 border-2 border-espresso space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-espresso">🎵 ระดับเสียงเพลง</span>
+                  <span className="text-[11px] font-bold text-crimson">
+                    {muted ? 'ปิดเสียง' : `${Math.round(musicVolume * 100)}%`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label="ลดเสียงเพลง"
+                    disabled={!muted && musicVolume <= 0}
+                    onClick={() => {
+                      soundEngine.playPop(520);
+                      const applied = soundEngine.adjustMusicVolume(-0.1);
+                      setMusicVolume(applied);
+                      setMuted(soundEngine.isMuted());
+                    }}
+                    className="w-6 h-6 rounded-full bg-cream-200 hover:bg-fairy-gold/60 border border-espresso font-bold text-sm leading-none flex items-center justify-center disabled:opacity-35 shrink-0"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="range"
+                    aria-label="ปรับระดับเสียงเพลง"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={muted ? 0 : Math.round(musicVolume * 100)}
+                    onChange={(e) => handleSetMusicVolume(Number(e.target.value) / 100, false)}
+                    className="flex-1 h-2 accent-crimson cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    aria-label="เพิ่มเสียงเพลง"
+                    disabled={!muted && musicVolume >= 1}
+                    onClick={() => {
+                      soundEngine.playPop(660);
+                      const applied = soundEngine.adjustMusicVolume(0.1);
+                      setMusicVolume(applied);
+                      setMuted(soundEngine.isMuted());
+                    }}
+                    className="w-6 h-6 rounded-full bg-cream-200 hover:bg-fairy-gold/60 border border-espresso font-bold text-sm leading-none flex items-center justify-center disabled:opacity-35 shrink-0"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
 
               {/* Demo Partner AI Toggle */}
               <label className="flex items-center justify-between gap-2 p-2 rounded-xl bg-cream-50 border-2 border-espresso cursor-pointer">
@@ -859,6 +1016,7 @@ export default function App() {
       <main
         onPointerDown={() => {
           if (showSettingsMenu) setShowSettingsMenu(false);
+          if (showVolumePopover) setShowVolumePopover(false);
         }}
         className="relative flex-1 min-h-0 w-full flex flex-col"
       >

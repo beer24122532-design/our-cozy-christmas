@@ -5,6 +5,25 @@
  * - Tactile procedural SFX (chime, sparkle, paper rustle, pop, camera shutter)
  */
 
+const STORAGE_KEY_MUSIC_VOL = 'cozy_christmas_music_volume';
+const DEFAULT_MUSIC_VOLUME = 0.5;
+const MAX_MUSIC_GAIN = 0.55;
+
+function loadSavedMusicVolume(): number {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_MUSIC_VOL);
+    if (raw !== null) {
+      const parsed = Number.parseFloat(raw);
+      if (Number.isFinite(parsed)) {
+        return Math.round(Math.max(0, Math.min(1, parsed)) * 100) / 100;
+      }
+    }
+  } catch {
+    // Ignore storage errors in restricted browsing modes
+  }
+  return DEFAULT_MUSIC_VOLUME;
+}
+
 class CozySoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
@@ -15,8 +34,22 @@ class CozySoundEngine {
   private musicSource: MediaElementAudioSourceNode | null = null;
 
   private muted = false;
+  private musicVolume = loadSavedMusicVolume();
   private initialized = false;
   private crackleTimer: number | null = null;
+
+  private computeMusicGain(): number {
+    if (this.musicVolume <= 0) return 0;
+    return Math.pow(this.musicVolume, 1.6) * MAX_MUSIC_GAIN;
+  }
+
+  private saveMusicVolume(): void {
+    try {
+      window.localStorage.setItem(STORAGE_KEY_MUSIC_VOL, String(this.musicVolume));
+    } catch {
+      // Ignore storage errors
+    }
+  }
 
   /** Lazily unlock Web Audio API on first user pointer/keyboard gesture */
   public unlock(): void {
@@ -47,7 +80,7 @@ class CozySoundEngine {
       this.sfxGain.connect(this.masterGain);
 
       this.musicGain = this.ctx.createGain();
-      this.musicGain.gain.value = 0.38;
+      this.musicGain.gain.value = this.computeMusicGain();
       this.musicGain.connect(this.masterGain);
 
       this.initialized = true;
@@ -62,8 +95,69 @@ class CozySoundEngine {
     return this.muted;
   }
 
+  public getMusicVolume(): number {
+    return this.musicVolume;
+  }
+
+  public setMusicVolume(volume: number): number {
+    const clamped = Math.round(Math.max(0, Math.min(1, volume)) * 100) / 100;
+    this.musicVolume = clamped;
+    this.saveMusicVolume();
+
+    if (clamped > 0) {
+      if (!this.initialized) {
+        this.unlock();
+      } else if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+
+      if (this.muted) {
+        this.muted = false;
+        if (this.ctx && this.masterGain) {
+          const now = this.ctx.currentTime;
+          this.masterGain.gain.cancelScheduledValues(now);
+          this.masterGain.gain.setValueAtTime(this.masterGain.gain.value, now);
+          this.masterGain.gain.linearRampToValueAtTime(0.75, now + 0.12);
+        }
+      }
+
+      this.ensurePlaylistPlaying();
+    }
+
+    const targetGain = this.computeMusicGain();
+    if (this.ctx && this.musicGain) {
+      const now = this.ctx.currentTime;
+      this.musicGain.gain.cancelScheduledValues(now);
+      this.musicGain.gain.setValueAtTime(this.musicGain.gain.value, now);
+      this.musicGain.gain.linearRampToValueAtTime(targetGain, now + 0.08);
+    } else if (this.musicAudio && !this.musicSource) {
+      this.musicAudio.volume = Math.min(1, targetGain);
+    }
+
+    return this.musicVolume;
+  }
+
+  public adjustMusicVolume(delta: number): number {
+    if (this.muted) {
+      const base = this.musicVolume <= 0 ? 0.3 : this.musicVolume;
+      const next = delta < 0 ? Math.max(0.1, base + delta) : Math.min(1, base + delta);
+      return this.setMusicVolume(next);
+    }
+    return this.setMusicVolume(this.musicVolume + delta);
+  }
+
   public setMuted(mute: boolean): void {
     this.muted = mute;
+    if (!mute && this.musicVolume <= 0) {
+      this.musicVolume = 0.3;
+      this.saveMusicVolume();
+      if (this.ctx && this.musicGain) {
+        const now = this.ctx.currentTime;
+        this.musicGain.gain.cancelScheduledValues(now);
+        this.musicGain.gain.setValueAtTime(this.musicGain.gain.value, now);
+        this.musicGain.gain.linearRampToValueAtTime(this.computeMusicGain(), now + 0.1);
+      }
+    }
     if (!this.initialized && !mute) {
       this.unlock();
     }

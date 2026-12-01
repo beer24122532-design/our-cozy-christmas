@@ -1059,28 +1059,35 @@ export const CameraIcon: React.FC<{ className?: string }> = ({ className = 'w-4 
   </svg>
 );
 
-export const SoundIcon: React.FC<{ muted: boolean; className?: string }> = ({
+export const SoundIcon: React.FC<{ muted: boolean; volume?: number; className?: string }> = ({
   muted,
+  volume = 1,
   className = 'w-4 h-4',
-}) => (
-  <svg viewBox="0 0 28 28" className={className} fill="none">
-    <path
-      d="M4 11 H9 L15 6 V22 L9 17 H4 Z"
-      fill={muted ? '#E6D6BE' : '#FFD166'}
-      stroke={INK}
-      strokeWidth="2.1"
-      strokeLinejoin="round"
-    />
-    {muted ? (
-      <path d="M19 10 L25 18 M25 10 L19 18" stroke="#C84B31" strokeWidth="2.4" strokeLinecap="round" />
-    ) : (
-      <>
-        <path d="M19 10.5 C21 12.2 21 15.8 19 17.5" stroke={INK} strokeWidth="2.1" strokeLinecap="round" />
-        <path d="M22.2 8 C25.3 11 25.3 17 22.2 20" stroke={INK} strokeWidth="2.1" strokeLinecap="round" />
-      </>
-    )}
-  </svg>
-);
+}) => {
+  const isSilent = muted || volume <= 0;
+  const isLow = !isSilent && volume < 0.45;
+  return (
+    <svg viewBox="0 0 28 28" className={className} fill="none">
+      <path
+        d="M4 11 H9 L15 6 V22 L9 17 H4 Z"
+        fill={isSilent ? '#E6D6BE' : '#FFD166'}
+        stroke={INK}
+        strokeWidth="2.1"
+        strokeLinejoin="round"
+      />
+      {isSilent ? (
+        <path d="M19 10 L25 18 M25 10 L19 18" stroke="#C84B31" strokeWidth="2.4" strokeLinecap="round" />
+      ) : (
+        <>
+          <path d="M19 10.5 C21 12.2 21 15.8 19 17.5" stroke={INK} strokeWidth="2.1" strokeLinecap="round" />
+          {!isLow && (
+            <path d="M22.2 8 C25.3 11 25.3 17 22.2 20" stroke={INK} strokeWidth="2.1" strokeLinecap="round" />
+          )}
+        </>
+      )}
+    </svg>
+  );
+};
 
 export const SettingsIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) => (
   <svg viewBox="0 0 28 28" className={className} fill="none">

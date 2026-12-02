@@ -1,18 +1,45 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  CanvasPlayMode,
+  CoupleAvatarConfig,
   CURSOR_COLOR_META,
   CursorColor,
   CursorState,
+  DEFAULT_COUPLE_AVATAR,
+  DEFAULT_FABRIC_THEME,
+  DEFAULT_FIREPLACE_STYLE,
+  DEFAULT_ROAMING_PET,
+  DEFAULT_SOFA_STYLE,
+  DEFAULT_TREE_STYLE,
+  DEFAULT_WALL_THEME,
+  DEFAULT_WINDOW_VIEW,
+  FABRIC_THEME_MAP,
+  FabricThemeId,
+  FIREPLACE_STYLES,
+  FireplaceStyleId,
   FloatingReaction,
   GreetingCard,
+  InteractiveBubble,
   ItemType,
   LightsConfig,
   PlacedItem,
   PlayerProfile,
+  RoamingPetConfig,
   RoomState,
+  SnowballThrow,
+  SOFA_STYLES,
+  SofaStyleId,
   SparkleBurst,
+  SparklerStroke,
   TabId,
+  TREE_STYLE_MAP,
+  TreeStyleId,
+  WALL_THEME_MAP,
+  WALL_THEMES,
+  WallThemeId,
+  WINDOW_VIEWS,
+  WindowViewId,
 } from './types';
 import { getSmartDropPosition } from './data/catalog';
 import {
@@ -38,9 +65,11 @@ import { OnboardingModal } from './components/OnboardingModal';
 import { CardModal } from './components/CardModal';
 import { EnvelopeViewer } from './components/EnvelopeViewer';
 import { PolaroidExport } from './components/PolaroidExport';
+import { AvatarModal } from './components/AvatarModal';
+import { CookieDecoratorModal } from './components/CookieDecoratorModal';
 import { useDemoPartner } from './hooks/useDemoPartner';
 
-/** Resize an uploaded local photo into a compact 180x180 square data URL for hanging Polaroid sync */
+/** Resize an uploaded local photo into a compact 180x180 square data URL for hanging Polaroid / Frame sync */
 function resizeImageFileToSquareDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -74,6 +103,14 @@ function getInitialRoomParam(): string | null {
   return code ? normalizeRoomCode(code) : null;
 }
 
+interface ActiveDrawerDrag {
+  type: ItemType;
+  pointerId: number;
+  pointerType: string;
+  clientX: number;
+  clientY: number;
+}
+
 export default function App() {
   const [invitedRoomId] = useState<string | null>(() => getInitialRoomParam());
   const [roomId, setRoomId] = useState<string | null>(null);
@@ -103,21 +140,30 @@ export default function App() {
   const [showCardComposer, setShowCardComposer] = useState(false);
   const [viewingCard, setViewingCard] = useState<GreetingCard | null>(null);
   const [showPolaroidExport, setShowPolaroidExport] = useState(false);
+  const [showAvatarModal, setShowAvatarModal] = useState(false);
+  const [showCookieModal, setShowCookieModal] = useState(false);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
 
-  // Visual effects
+  // Visual effects & lively room interactivity
   const [sparkles, setSparkles] = useState<SparkleBurst[]>([]);
   const [reactions, setReactions] = useState<FloatingReaction[]>([]);
+  const [bubbles, setBubbles] = useState<InteractiveBubble[]>([]);
+  const [sparklerStrokes, setSparklerStrokes] = useState<SparklerStroke[]>([]);
+  const [snowballs, setSnowballs] = useState<SnowballThrow[]>([]);
+  const [playMode, setPlayMode] = useState<CanvasPlayMode>('decorate');
+  const [sparklerColor, setSparklerColor] = useState<string>('#FFD166');
+  const [shakeTick, setShakeTick] = useState<number>(0);
+  const [fireBoosted, setFireBoosted] = useState(false);
+  const fireTimerRef = useRef<number | null>(null);
 
   // Active drawer drag state (floating preview under finger/cursor)
-  const [drawerDrag, setDrawerDrag] = useState<{
-    type: ItemType;
-    pointerId: number;
-    pointerType: string;
-    clientX: number;
-    clientY: number;
-  } | null>(null);
+  const [drawerDrag, setDrawerDrag] = useState<ActiveDrawerDrag | null>(null);
+  const drawerDragRef = useRef<ActiveDrawerDrag | null>(null);
+  const isDraggingDrawer = drawerDrag !== null;
+
+  // Track which placed item the local player is mid-drag on, so partner updates never snap it back!
+  const activeDragItemIdRef = useRef<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const syncRef = useRef<RoomSyncService | null>(null);
@@ -203,28 +249,63 @@ export default function App() {
     }, 2400);
   }, []);
 
-  // Commit room state locally + broadcast over Firebase / BroadcastChannel
-  const commitRoomState = useCallback(
-    (updater: (prev: RoomState) => RoomState, recordUndo = false) => {
-      setRoomState((prev) => {
-        if (recordUndo) {
-          setHistoryStack((h) => [...h.slice(-19), prev.items]);
+  const spawnBubble = useCallback((x: number, y: number, text: string) => {
+    const id = `bb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setBubbles((prev) => [...prev.slice(-6), { id, x, y, text, createdAt: Date.now() }]);
+    window.setTimeout(() => {
+      setBubbles((prev) => prev.filter((b) => b.id !== id));
+    }, 1900);
+  }, []);
+
+  const addSparklerVisual = useCallback((stroke: SparklerStroke) => {
+    setSparklerStrokes((prev) => [...prev.slice(-12), stroke]);
+    window.setTimeout(() => {
+      setSparklerStrokes((prev) => prev.filter((s) => s.id !== stroke.id));
+    }, 4300);
+  }, []);
+
+  const addSnowballVisual = useCallback(
+    (sb: SnowballThrow, hitPartner: boolean) => {
+      setSnowballs((prev) => [...prev.slice(-8), sb]);
+      window.setTimeout(() => {
+        soundEngine.playPop(hitPartner ? 420 : 560);
+        spawnSparkle(sb.toX, sb.toY);
+        if (hitPartner) {
+          setShakeTick((n) => n + 1);
+          spawnBubble(sb.toX, sb.toY - 4, `❄️ โดนบอลหิมะจาก ${sb.senderName}! ⛄`);
         }
-        const next = { ...updater(prev), updatedAt: Date.now() };
-        syncRef.current?.updateRoomState(next);
-        return next;
-      });
+      }, 360);
+      window.setTimeout(() => {
+        setSnowballs((prev) => prev.filter((item) => item.id !== sb.id));
+      }, 1450);
     },
-    []
+    [spawnSparkle, spawnBubble]
   );
 
-  // Connect real-time multiplayer sync once player enters a room
+  const pushUndoSnapshot = useCallback(() => {
+    setHistoryStack((h) => [...h.slice(-19), roomStateRef.current.items]);
+  }, []);
+
+  // Connect real-time CRDT multiplayer sync once player enters a room
   useEffect(() => {
     if (!roomId || !myPlayer) return;
 
     const service = new RoomSyncService(roomId, myPlayer, {
       onRoomState: (incoming) => {
-        setRoomState(incoming);
+        setRoomState((prev) => {
+          const draggingId = activeDragItemIdRef.current;
+          if (!draggingId) return incoming;
+          // Preserve the local user's actively dragged item position while merging all partner updates!
+          const localDragged = prev.items.find((it) => it.id === draggingId);
+          if (!localDragged) return incoming;
+          const existsInIncoming = incoming.items.some((it) => it.id === draggingId);
+          const mergedItems = existsInIncoming
+            ? incoming.items.map((it) =>
+                it.id === draggingId ? { ...it, x: localDragged.x, y: localDragged.y } : it
+              )
+            : [...incoming.items, localDragged];
+          return { ...incoming, items: mergedItems };
+        });
       },
       onPlayersChange: (nextPlayers) => {
         setPlayers(nextPlayers);
@@ -236,6 +317,13 @@ export default function App() {
         soundEngine.playPop(740);
         spawnReactionVisual(reaction);
       },
+      onSparklerStroke: (stroke) => {
+        soundEngine.playSparkle();
+        addSparklerVisual(stroke);
+      },
+      onSnowball: (sb) => {
+        addSnowballVisual(sb, true);
+      },
       onStatusChange: setSyncStatus,
     });
 
@@ -246,7 +334,7 @@ export default function App() {
       service.disconnect();
       syncRef.current = null;
     };
-  }, [roomId, myPlayer, spawnReactionVisual]);
+  }, [roomId, myPlayer, spawnReactionVisual, addSparklerVisual, addSnowballVisual]);
 
   // Identify connected real partner(s)
   const realPartners = useMemo(() => {
@@ -266,11 +354,13 @@ export default function App() {
     onDemoPlayer: setDemoPlayer,
     onPlaceItem: (item) => {
       soundEngine.playChime();
-      commitRoomState((prev) => ({ ...prev, items: [...prev.items, item] }), false);
+      const next = syncRef.current?.upsertItem(item);
+      if (next) setRoomState(next);
     },
     onSendDemoCard: (card) => {
       soundEngine.playPaperRustle();
-      commitRoomState((prev) => ({ ...prev, cards: [...prev.cards, card] }), false);
+      const next = syncRef.current?.upsertCard(card);
+      if (next) setRoomState(next);
       showToast('แฟน 💖 แอบวางการ์ดลับไว้ใต้ต้นคริสต์มาส! 💌');
     },
     onSendReaction: (reaction) => {
@@ -320,13 +410,15 @@ export default function App() {
     [myPlayer]
   );
 
-  // Place a new decoration item onto the room canvas
+  // Place a new decoration item onto the room canvas (CRDT atomic upsert — never overwrites partner!)
   const addDecorationAt = useCallback(
     (type: ItemType, x: number, y: number) => {
       if (!myPlayer) return;
+      pushUndoSnapshot();
       const maxZ = roomStateRef.current.items.reduce((m, it) => Math.max(m, it.zIndex), 10);
+      const uniquePlayerTag = myPlayer.id.slice(-6);
       const newItem: PlacedItem = {
-        id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `item-${uniquePlayerTag}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         type,
         x,
         y,
@@ -336,32 +428,49 @@ export default function App() {
         zIndex: maxZ + 1,
         placedBy: myPlayer.id,
       };
-      commitRoomState((prev) => ({ ...prev, items: [...prev.items, newItem] }), true);
+
+      const next = syncRef.current?.upsertItem(newItem);
+      if (next) {
+        setRoomState(next);
+      } else {
+        setRoomState((prev) => ({
+          ...prev,
+          items: [...prev.items, { ...newItem, updatedAt: Date.now() }],
+        }));
+      }
+
       setSelectedItemId(newItem.id);
       spawnSparkle(x, y);
       soundEngine.playChime();
       broadcastMyCursor(x, y, false, null, true);
 
-      if (type === 'mini-polaroid') {
-        showToast('แตะปุ่ม 📷 บนโพลารอยด์ เพื่อใส่รูปคู่ของเราได้เลย!');
+      if (type === 'mini-polaroid' || type === 'photo-frame') {
+        showToast('แตะปุ่ม 📷 บนกรอบรูป เพื่ออัปโหลดรูปคู่ของเราได้เลย!');
       }
     },
-    [myPlayer, commitRoomState, spawnSparkle, broadcastMyCursor, showToast]
+    [myPlayer, pushUndoSnapshot, spawnSparkle, broadcastMyCursor, showToast]
   );
 
-  // Window-level pointer listeners while dragging a new item from the Bottom Drawer
+  // Keep fresh refs for stable window drag listeners so partner updates NEVER drop a pointerup!
+  const addDecorationAtRef = useRef(addDecorationAt);
+  addDecorationAtRef.current = addDecorationAt;
+  const broadcastMyCursorRef = useRef(broadcastMyCursor);
+  broadcastMyCursorRef.current = broadcastMyCursor;
+
+  // Attach window pointer listeners ONCE when starting a drawer drag (zero churn per frame!)
   useEffect(() => {
-    if (!drawerDrag) return;
+    if (!isDraggingDrawer) return;
 
     const handleMove = (e: PointerEvent) => {
-      if (e.pointerId !== drawerDrag.pointerId) return;
-      setDrawerDrag((prev) =>
-        prev ? { ...prev, clientX: e.clientX, clientY: e.clientY } : null
-      );
+      const current = drawerDragRef.current;
+      if (!current || e.pointerId !== current.pointerId) return;
+      const updated: ActiveDrawerDrag = { ...current, clientX: e.clientX, clientY: e.clientY };
+      drawerDragRef.current = updated;
+      setDrawerDrag(updated);
 
       const stageRect = stageRef.current?.getBoundingClientRect();
       if (stageRect) {
-        const touchOffset = drawerDrag.pointerType === 'touch' ? 56 : 0;
+        const touchOffset = current.pointerType === 'touch' ? 56 : 0;
         const dropY = e.clientY - touchOffset;
         if (
           e.clientX >= stageRect.left &&
@@ -371,29 +480,33 @@ export default function App() {
         ) {
           const nx = ((e.clientX - stageRect.left) / stageRect.width) * 100;
           const ny = ((dropY - stageRect.top) / stageRect.height) * 100;
-          broadcastMyCursor(nx, ny, true, drawerDrag.type);
+          broadcastMyCursorRef.current(nx, ny, true, current.type);
         }
       }
     };
 
     const handleUp = (e: PointerEvent) => {
-      if (e.pointerId !== drawerDrag.pointerId) return;
+      const current = drawerDragRef.current;
+      if (!current || e.pointerId !== current.pointerId) return;
+
+      drawerDragRef.current = null;
+      setDrawerDrag(null);
+
       const stageRect = stageRef.current?.getBoundingClientRect();
-      const touchOffset = drawerDrag.pointerType === 'touch' ? 56 : 0;
+      const touchOffset = current.pointerType === 'touch' ? 56 : 0;
       const dropY = e.clientY - touchOffset;
 
       if (
         stageRect &&
-        e.clientX >= stageRect.left - 18 &&
-        e.clientX <= stageRect.right + 18 &&
-        dropY >= stageRect.top - 18 &&
-        dropY <= stageRect.bottom + 18
+        e.clientX >= stageRect.left - 24 &&
+        e.clientX <= stageRect.right + 24 &&
+        dropY >= stageRect.top - 24 &&
+        dropY <= stageRect.bottom + 24
       ) {
         const nx = Math.max(4, Math.min(96, ((e.clientX - stageRect.left) / stageRect.width) * 100));
         const ny = Math.max(5, Math.min(95, ((dropY - stageRect.top) / stageRect.height) * 100));
-        addDecorationAt(drawerDrag.type, nx, ny);
+        addDecorationAtRef.current(current.type, nx, ny);
       }
-      setDrawerDrag(null);
     };
 
     window.addEventListener('pointermove', handleMove, { passive: true });
@@ -404,89 +517,94 @@ export default function App() {
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
     };
-  }, [drawerDrag, addDecorationAt, broadcastMyCursor]);
+  }, [isDraggingDrawer]);
 
   const handleStartDragFromDrawer = (type: ItemType, e: React.PointerEvent) => {
     soundEngine.playPop(540);
     setSelectedItemId(null);
-    setDrawerDrag({
+    const nextDrag: ActiveDrawerDrag = {
       type,
       pointerId: e.pointerId,
       pointerType: e.pointerType,
       clientX: e.clientX,
       clientY: e.clientY,
-    });
+    };
+    drawerDragRef.current = nextDrag;
+    setDrawerDrag(nextDrag);
   };
 
   const handleQuickPlaceFromDrawer = (type: ItemType) => {
+    if (type === 'diy-cookie') {
+      soundEngine.playPop(660);
+      setShowCookieModal(true);
+      return;
+    }
     const pos = getSmartDropPosition(type, roomStateRef.current.items.length);
     addDecorationAt(type, pos.x, pos.y);
   };
 
-  // Placed item actions
+  // Placed item actions (all atomic CRDT ops so simultaneous edits merge cleanly!)
+  const handleActiveDragChange = useCallback((itemId: string | null) => {
+    activeDragItemIdRef.current = itemId;
+  }, []);
+
   const handleMovePlacedItem = useCallback(
     (id: string, x: number, y: number, finished: boolean) => {
-      setRoomState((prev) => {
-        const nextItems = prev.items.map((it) => (it.id === id ? { ...it, x, y } : it));
-        const next: RoomState = { ...prev, items: nextItems, updatedAt: Date.now() };
-        if (finished) {
-          syncRef.current?.updateRoomState(next);
-          spawnSparkle(x, y);
-          soundEngine.playPop(680);
-        } else {
-          // Throttle live item drag sync smoothly (the transport queues updates)
-          if (Date.now() - lastCursorSentRef.current >= 33) {
-            syncRef.current?.updateRoomState(next, { live: true });
-          }
+      const existing = roomStateRef.current.items.find((it) => it.id === id);
+      if (!existing) return;
+
+      const movedItem: PlacedItem = { ...existing, x, y };
+      if (finished) {
+        activeDragItemIdRef.current = null;
+        const next = syncRef.current?.upsertItem(movedItem, { live: false });
+        if (next) setRoomState(next);
+        spawnSparkle(x, y);
+        soundEngine.playPop(680);
+      } else {
+        // Optimistic 60fps local move + throttled atomic live op
+        setRoomState((prev) => ({
+          ...prev,
+          items: prev.items.map((it) => (it.id === id ? { ...it, x, y } : it)),
+        }));
+        if (Date.now() - lastCursorSentRef.current >= 33) {
+          syncRef.current?.upsertItem(movedItem, { live: true });
         }
-        return next;
-      });
+      }
     },
     [spawnSparkle]
   );
 
   const handleUpdateItem = useCallback(
     (id: string, patch: Partial<PlacedItem>) => {
+      const existing = roomStateRef.current.items.find((it) => it.id === id);
+      if (!existing) return;
       soundEngine.playPop(640);
-      commitRoomState(
-        (prev) => ({
-          ...prev,
-          items: prev.items.map((it) => (it.id === id ? { ...it, ...patch } : it)),
-        }),
-        true
-      );
+      pushUndoSnapshot();
+      const next = syncRef.current?.upsertItem({ ...existing, ...patch });
+      if (next) setRoomState(next);
     },
-    [commitRoomState]
+    [pushUndoSnapshot]
   );
 
   const handleDeleteItem = useCallback(
     (id: string) => {
       soundEngine.playPop(420);
       setSelectedItemId(null);
-      commitRoomState(
-        (prev) => ({
-          ...prev,
-          items: prev.items.filter((it) => it.id !== id),
-        }),
-        true
-      );
+      pushUndoSnapshot();
+      const next = syncRef.current?.deleteItem(id);
+      if (next) setRoomState(next);
     },
-    [commitRoomState]
+    [pushUndoSnapshot]
   );
 
-  const handleBringToFront = useCallback(
-    (id: string) => {
-      soundEngine.playPop(720);
-      commitRoomState((prev) => {
-        const maxZ = prev.items.reduce((m, it) => Math.max(m, it.zIndex), 10);
-        return {
-          ...prev,
-          items: prev.items.map((it) => (it.id === id ? { ...it, zIndex: maxZ + 1 } : it)),
-        };
-      }, false);
-    },
-    [commitRoomState]
-  );
+  const handleBringToFront = useCallback((id: string) => {
+    const existing = roomStateRef.current.items.find((it) => it.id === id);
+    if (!existing) return;
+    soundEngine.playPop(720);
+    const maxZ = roomStateRef.current.items.reduce((m, it) => Math.max(m, it.zIndex), 10);
+    const next = syncRef.current?.upsertItem({ ...existing, zIndex: maxZ + 1 });
+    if (next) setRoomState(next);
+  }, []);
 
   const handleUndo = () => {
     if (historyStack.length === 0) return;
@@ -494,7 +612,8 @@ export default function App() {
     const previousItems = historyStack[historyStack.length - 1];
     setHistoryStack((h) => h.slice(0, -1));
     setSelectedItemId(null);
-    commitRoomState((prev) => ({ ...prev, items: previousItems }), false);
+    const next = syncRef.current?.restoreItems(previousItems);
+    if (next) setRoomState(next);
     showToast('ย้อนกลับการตกแต่งล่าสุดแล้ว ↩️');
   };
 
@@ -503,16 +622,212 @@ export default function App() {
     setSelectedItemId(null);
     setShowClearConfirm(false);
     setShowSettingsMenu(false);
-    commitRoomState((prev) => ({ ...prev, items: [] }), true);
+    pushUndoSnapshot();
+    const next = syncRef.current?.clearItems();
+    if (next) setRoomState(next);
     showToast('เคลียร์ของตกแต่งเรียบร้อย เริ่มแต่งใหม่ได้เลย ✨');
   };
 
   const handleUpdateLights = (patch: Partial<LightsConfig>) => {
     soundEngine.playSparkle();
-    commitRoomState((prev) => ({ ...prev, lights: { ...prev.lights, ...patch } }), false);
+    const next = syncRef.current?.updateLights(patch);
+    if (next) setRoomState(next);
   };
 
-  // Mini Polaroid custom photo upload handler
+  const handleUpdateWallTheme = (theme: WallThemeId) => {
+    soundEngine.playSparkle();
+    const next = syncRef.current?.updateWallTheme(theme);
+    if (next) setRoomState(next);
+    const meta = WALL_THEME_MAP[theme];
+    if (meta) {
+      showToast(`เปลี่ยนสีผนังห้องเป็น "${meta.label}" แล้ว 🎨`);
+    }
+  };
+
+  const handleUpdateTreeStyle = (style: TreeStyleId) => {
+    soundEngine.playSparkle();
+    const next = syncRef.current?.updateTreeStyle(style);
+    if (next) setRoomState(next);
+    const meta = TREE_STYLE_MAP[style];
+    if (meta) showToast(`เปลี่ยนต้นคริสต์มาสเป็น "${meta.label}" แล้ว 🌲`);
+  };
+
+  const handleUpdateWindowView = (view: WindowViewId) => {
+    soundEngine.playSparkle();
+    const next = syncRef.current?.updateWindowView(view);
+    if (next) setRoomState(next);
+    const meta = WINDOW_VIEWS.find((v) => v.id === view);
+    if (meta) showToast(`เปลี่ยนวิวหน้าต่างเป็น "${meta.label}" แล้ว ${meta.icon}`);
+  };
+
+  const handleUpdateFabricTheme = (fabric: FabricThemeId) => {
+    soundEngine.playSparkle();
+    const next = syncRef.current?.updateFabricTheme(fabric);
+    if (next) setRoomState(next);
+    const meta = FABRIC_THEME_MAP[fabric];
+    if (meta) showToast(`เปลี่ยนสีพรม ผ้าม่าน และโซฟาเป็น "${meta.label}" แล้ว 🧶`);
+  };
+
+  const handleUpdateFireplaceStyle = (style: FireplaceStyleId) => {
+    soundEngine.playSparkle();
+    const next = syncRef.current?.updateFireplaceStyle(style);
+    if (next) setRoomState(next);
+    const meta = FIREPLACE_STYLES.find((f) => f.id === style);
+    if (meta) showToast(`เปลี่ยนเตาผิงเป็น "${meta.label}" แล้ว ${meta.icon}`);
+  };
+
+  const handleUpdateSofaStyle = (style: SofaStyleId) => {
+    soundEngine.playSparkle();
+    const next = syncRef.current?.updateSofaStyle(style);
+    if (next) setRoomState(next);
+    const meta = SOFA_STYLES.find((s) => s.id === style);
+    if (meta) showToast(`เปลี่ยนโซฟาเป็น "${meta.label}" แล้ว ${meta.icon}`);
+  };
+
+  const handleUpdateCoupleAvatar = (avatar: CoupleAvatarConfig) => {
+    soundEngine.playPop(680);
+    const next = syncRef.current?.updateCoupleAvatar(avatar);
+    if (next) setRoomState(next);
+  };
+
+  const handleUpdateRoamingPet = (pet: RoamingPetConfig) => {
+    soundEngine.playPop(680);
+    const next = syncRef.current?.updateRoamingPet(pet);
+    if (next) setRoomState(next);
+  };
+
+  const handleTapRoamingPet = useCallback(
+    (x: number, y: number, petType: 'cat' | 'corgi', petName: string) => {
+      if (petType === 'corgi') {
+        soundEngine.playWoof();
+        spawnBubble(x, y - 7, `${petName}: โฮ่ง! รักนะ 🐾💛`);
+      } else {
+        soundEngine.playMeow();
+        spawnBubble(x, y - 7, `${petName}: เมี้ยว~ อ้อนจัง 🐱💕`);
+      }
+      spawnSparkle(x, y - 3);
+    },
+    [spawnBubble, spawnSparkle]
+  );
+
+  const handleCommitSparklerStroke = useCallback(
+    (points: Array<{ x: number; y: number }>, color: string) => {
+      if (!myPlayer) return;
+      soundEngine.playSparkle();
+      const stroke: SparklerStroke = {
+        id: `spk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        senderId: myPlayer.id,
+        color,
+        points,
+        createdAt: Date.now(),
+      };
+      addSparklerVisual(stroke);
+      syncRef.current?.sendSparklerStroke(stroke);
+    },
+    [myPlayer, addSparklerVisual]
+  );
+
+  const handleThrowSnowball = useCallback(
+    (toX: number, toY: number) => {
+      if (!myPlayer) return;
+      const hitPartner = partnerCursors.some(
+        (c) => Math.hypot(c.x - toX, c.y - toY) <= 15
+      );
+      const sb: SnowballThrow = {
+        id: `sb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        senderId: myPlayer.id,
+        senderName: myPlayer.name,
+        fromX: 25 + Math.random() * 50,
+        fromY: 102,
+        toX,
+        toY,
+        createdAt: Date.now(),
+      };
+      addSnowballVisual(sb, hitPartner);
+      syncRef.current?.sendSnowball(sb);
+    },
+    [myPlayer, partnerCursors, addSnowballVisual]
+  );
+
+  const handleSaveDiyCookie = (pngDataUrl: string) => {
+    if (!myPlayer) return;
+    setShowCookieModal(false);
+    pushUndoSnapshot();
+    const pos = getSmartDropPosition('diy-cookie', roomStateRef.current.items.length);
+    const maxZ = roomStateRef.current.items.reduce((m, it) => Math.max(m, it.zIndex), 10);
+    const newItem: PlacedItem = {
+      id: `item-${myPlayer.id.slice(-6)}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      type: 'diy-cookie',
+      x: pos.x,
+      y: pos.y,
+      scale: 1,
+      rotation: 0,
+      flipX: false,
+      zIndex: maxZ + 1,
+      placedBy: myPlayer.id,
+      photoDataUrl: pngDataUrl,
+    };
+    const next = syncRef.current?.upsertItem(newItem);
+    if (next) setRoomState(next);
+    setSelectedItemId(newItem.id);
+    spawnSparkle(pos.x, pos.y);
+    soundEngine.playChime();
+    showToast('แขวนคุกกี้ฝีมือเราบนต้นคริสต์มาสแล้ว! 🍪🎄');
+  };
+
+  // Interactive Room Play Handlers (Fireplace, Pets, Vinyl, Cocoa, Snow Globe, Chibi Couple!)
+  const handleStokeFire = useCallback(() => {
+    soundEngine.playFireStoke();
+    setFireBoosted(true);
+    spawnSparkle(11.5, 68);
+    spawnBubble(14, 59, '🔥 เติมฟืนแล้ว อุ่นจังเลย~');
+    if (fireTimerRef.current) window.clearTimeout(fireTimerRef.current);
+    fireTimerRef.current = window.setTimeout(() => setFireBoosted(false), 3400);
+  }, [spawnSparkle, spawnBubble]);
+
+  const handleInteractItem = useCallback(
+    (item: PlacedItem) => {
+      switch (item.type) {
+        case 'sleeping-cat':
+          soundEngine.playMeow();
+          spawnSparkle(item.x, item.y - 4);
+          spawnBubble(item.x, item.y - 6, 'เมี้ยว~ 💤💕');
+          break;
+        case 'cozy-corgi':
+          soundEngine.playWoof();
+          spawnSparkle(item.x, item.y - 5);
+          spawnBubble(item.x, item.y - 7, 'โฮ่ง! ดีใจจัง 🐾💛');
+          break;
+        case 'vinyl-player':
+          soundEngine.skipPlaylistSegment();
+          spawnSparkle(item.x, item.y - 5);
+          spawnBubble(item.x, item.y - 7, '🎵 สลับท่อนเพลงแล้ว~ ♪');
+          break;
+        case 'hot-cocoa':
+          soundEngine.playPop(720);
+          spawnBubble(item.x, item.y - 6, 'โกโก้อุ่นจัง~ ☕✨');
+          break;
+        case 'cookies-milk':
+          soundEngine.playPop(660);
+          spawnBubble(item.x, item.y - 6, 'งั่มๆ อร่อย~ 🍪🥛');
+          break;
+        case 'snow-globe':
+          soundEngine.playSparkle();
+          spawnSparkle(item.x, item.y - 4);
+          spawnBubble(item.x, item.y - 7, '❄️ เขย่าหิมะวิบวับ!');
+          break;
+      }
+    },
+    [spawnSparkle, spawnBubble]
+  );
+
+  const handleTapCouple = useCallback(() => {
+    soundEngine.playPop(780);
+    setSelectedItemId(null);
+    setShowAvatarModal(true);
+  }, []);
+
+  // Mini Polaroid / Photo Frame custom photo upload handler
   const handleRequestPolaroidPhoto = (itemId: string) => {
     photoTargetIdRef.current = itemId;
     fileInputRef.current?.click();
@@ -527,7 +842,7 @@ export default function App() {
     try {
       const dataUrl = await resizeImageFileToSquareDataUrl(file);
       handleUpdateItem(targetId, { photoDataUrl: dataUrl });
-      showToast('ใส่รูปคู่ในโพลารอยด์เรียบร้อยแล้ว 💖📷');
+      showToast('ใส่รูปคู่เรียบร้อยแล้ว 💖📷');
     } catch {
       showToast('ไม่สามารถอ่านไฟล์รูปภาพนี้ได้ กรุณาลองรูปอื่นนะ');
     }
@@ -539,7 +854,6 @@ export default function App() {
     soundEngine.playPop(700);
     const shareUrl = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomId)}`;
 
-    // Try native mobile share sheet on touch devices first
     const isMobileLike = window.matchMedia('(pointer: coarse)').matches;
     if (isMobileLike && navigator.share) {
       try {
@@ -565,7 +879,6 @@ export default function App() {
       // Fallback to legacy copy below
     }
 
-    // Rock-solid fallback copy
     try {
       const ta = document.createElement('textarea');
       ta.value = shareUrl;
@@ -581,12 +894,13 @@ export default function App() {
     }
   };
 
-  // Greeting Cards handlers
+  // Greeting Cards handlers (CRDT atomic ops)
   const handleSaveCard = (card: GreetingCard) => {
     soundEngine.playPaperRustle();
     soundEngine.playChime();
     setShowCardComposer(false);
-    commitRoomState((prev) => ({ ...prev, cards: [...prev.cards, card] }), false);
+    const next = syncRef.current?.upsertCard(card);
+    if (next) setRoomState(next);
     spawnSparkle(card.x, card.y);
     showToast('วางซองการ์ดลับไว้ใต้ต้นคริสต์มาสแล้ว 💌✨');
   };
@@ -600,26 +914,24 @@ export default function App() {
   const handleMarkCardOpened = useCallback(
     (cardId: string) => {
       if (!myPlayer) return;
-      commitRoomState((prev) => ({
-        ...prev,
-        cards: prev.cards.map((c) => {
-          if (c.id !== cardId) return c;
-          const opened = c.openedBy || [];
-          if (opened.includes(myPlayer.id)) return c;
-          return { ...c, openedBy: [...opened, myPlayer.id] };
-        }),
-      }));
+      const existing = roomStateRef.current.cards.find((c) => c.id === cardId);
+      if (!existing) return;
+      const opened = existing.openedBy || [];
+      if (opened.includes(myPlayer.id)) return;
+      const next = syncRef.current?.upsertCard({
+        ...existing,
+        openedBy: [...opened, myPlayer.id],
+      });
+      if (next) setRoomState(next);
     },
-    [myPlayer, commitRoomState]
+    [myPlayer]
   );
 
   const handleDeleteCard = (cardId: string) => {
     soundEngine.playPop(420);
     setViewingCard(null);
-    commitRoomState((prev) => ({
-      ...prev,
-      cards: prev.cards.filter((c) => c.id !== cardId),
-    }));
+    const next = syncRef.current?.deleteCard(cardId);
+    if (next) setRoomState(next);
   };
 
   const handleSendHeartReaction = () => {
@@ -661,6 +973,14 @@ export default function App() {
     : CURSOR_COLOR_META.pink;
 
   const coupleLabel = `${myPlayer?.name || 'คุณ'} & ${activePartner?.name || 'แฟน 💖'}`;
+  const currentWallTheme: WallThemeId = roomState.wallTheme || DEFAULT_WALL_THEME;
+  const currentTreeStyle: TreeStyleId = roomState.treeStyle || DEFAULT_TREE_STYLE;
+  const currentWindowView: WindowViewId = roomState.windowView || DEFAULT_WINDOW_VIEW;
+  const currentFabricTheme: FabricThemeId = roomState.fabricTheme || DEFAULT_FABRIC_THEME;
+  const currentFireplaceStyle: FireplaceStyleId = roomState.fireplaceStyle || DEFAULT_FIREPLACE_STYLE;
+  const currentSofaStyle: SofaStyleId = roomState.sofaStyle || DEFAULT_SOFA_STYLE;
+  const currentCoupleAvatar: CoupleAvatarConfig = roomState.coupleAvatar || DEFAULT_COUPLE_AVATAR;
+  const currentRoamingPet: RoamingPetConfig = roomState.roamingPet || DEFAULT_ROAMING_PET;
 
   const syncLabel =
     syncStatus.backend === 'firebase'
@@ -675,7 +995,7 @@ export default function App() {
 
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden flex flex-col bg-cream-100 text-espresso">
-      {/* Hidden photo upload input for Mini Polaroid ornament */}
+      {/* Hidden photo upload input for Mini Polaroid / Photo Frame */}
       <input
         ref={fileInputRef}
         type="file"
@@ -826,7 +1146,7 @@ export default function App() {
               <button
                 type="button"
                 aria-label="ตั้งค่าห้อง"
-                title="ตั้งค่าห้อง • ระดับเสียง • โหมดจำลองแฟน • เคลียร์ห้อง"
+                title="ตั้งค่าห้อง • สีผนัง • ระดับเสียง • โหมดจำลองแฟน"
                 onClick={() => {
                   setShowVolumePopover(false);
                   setShowSettingsMenu((s) => !s);
@@ -888,7 +1208,7 @@ export default function App() {
               initial={{ opacity: 0, y: -8, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -6, scale: 0.95 }}
-              className="absolute right-3 top-12 z-50 w-64 sketch-card paper-grain p-3 space-y-2.5 text-xs"
+              className="absolute right-3 top-12 z-50 w-68 max-w-[90vw] sketch-card paper-grain p-3 space-y-2.5 text-xs"
             >
               <div className="flex items-center justify-between gap-2 border-b border-espresso/20 pb-1.5">
                 <span className="font-bold text-espresso truncate">
@@ -909,6 +1229,39 @@ export default function App() {
               >
                 🔗 คัดลอกลิงก์ชวนแฟน
               </button>
+
+              {/* Quick Wall Color Picker inside Settings */}
+              <div className="p-2 rounded-xl bg-cream-50 border-2 border-espresso space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-espresso">🎨 สีผนังห้อง</span>
+                  <span className="text-[10px] font-bold text-espresso-soft">
+                    {WALL_THEME_MAP[currentWallTheme]?.label}
+                  </span>
+                </div>
+                <div className="grid grid-cols-8 gap-1">
+                  {WALL_THEMES.map((t) => {
+                    const active = currentWallTheme === t.id;
+                    const isDark = t.id === 'midnight-pine';
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        title={t.label}
+                        onClick={() => handleUpdateWallTheme(t.id)}
+                        className={`w-6 h-6 rounded-full border-2 border-espresso flex items-center justify-center text-[10px] font-bold transition-transform active:scale-90 ${
+                          active ? 'ring-2 ring-crimson scale-110' : ''
+                        }`}
+                        style={{
+                          backgroundColor: t.swatch,
+                          color: isDark ? '#FFFDF7' : '#2C1E16',
+                        }}
+                      >
+                        {active ? '✓' : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
               {/* Music Volume Control inside Settings */}
               <div className="p-2 rounded-xl bg-cream-50 border-2 border-espresso space-y-1.5">
@@ -1024,28 +1377,115 @@ export default function App() {
           stageRef={stageRef}
           items={roomState.items}
           lights={roomState.lights}
+          wallTheme={currentWallTheme}
+          treeStyle={currentTreeStyle}
+          windowView={currentWindowView}
+          fabricTheme={currentFabricTheme}
+          fireplaceStyle={currentFireplaceStyle}
+          sofaStyle={currentSofaStyle}
+          coupleAvatar={currentCoupleAvatar}
+          roamingPet={currentRoamingPet}
           cards={roomState.cards}
           myPlayerId={myPlayer?.id || ''}
           selectedItemId={selectedItemId}
           partnerCursors={partnerCursors}
           sparkles={sparkles}
           reactions={reactions}
-          isDraggingFromDrawer={Boolean(drawerDrag)}
+          bubbles={bubbles}
+          sparklerStrokes={sparklerStrokes}
+          snowballs={snowballs}
+          playMode={playMode}
+          sparklerColor={sparklerColor}
+          fireBoosted={fireBoosted}
+          shakeTick={shakeTick}
+          isDraggingFromDrawer={isDraggingDrawer}
           onSelectItem={setSelectedItemId}
           onMoveItem={handleMovePlacedItem}
+          onActiveDragChange={handleActiveDragChange}
           onUpdateItem={handleUpdateItem}
           onDeleteItem={handleDeleteItem}
           onBringToFront={handleBringToFront}
           onRequestPolaroidPhoto={handleRequestPolaroidPhoto}
+          onInteractItem={handleInteractItem}
+          onStokeFire={handleStokeFire}
+          onTapCouple={handleTapCouple}
+          onTapRoamingPet={handleTapRoamingPet}
+          onCommitSparklerStroke={handleCommitSparklerStroke}
+          onThrowSnowball={handleThrowSnowball}
           onOpenCard={handleOpenCard}
           onPointerMoveNormalized={broadcastMyCursor}
           captureMode={showPolaroidExport}
         />
 
-        {/* Quick Floating Undo & Demo Hint Chips on Stage Corner */}
+        {/* Quick Floating Play Mode Bar (Sparkler, Snowball, DIY Cookie, Undo) & Demo Hint */}
         {roomId && !showPolaroidExport && (
-          <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 z-20 flex items-start justify-between">
-            <div className="pointer-events-auto flex items-center gap-1.5">
+          <div className="pointer-events-none absolute top-2 left-2 right-2 z-20 flex items-start justify-between gap-1.5">
+            <div className="pointer-events-auto flex items-center flex-wrap gap-1.5">
+              {/* Sparkler Doodle Mode Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.playSparkle();
+                  setSelectedItemId(null);
+                  setPlayMode((m) => (m === 'sparkler' ? 'decorate' : 'sparkler'));
+                }}
+                className={`px-2.5 py-1 text-[11px] font-bold sketch-pill ${
+                  playMode === 'sparkler'
+                    ? 'bg-fairy-gold text-espresso'
+                    : 'bg-cream-100/95 hover:bg-fairy-gold/50 text-espresso'
+                }`}
+              >
+                🎇 {playMode === 'sparkler' ? 'หยุดวาด' : 'ไฟเย็น'}
+              </button>
+
+              {playMode === 'sparkler' && (
+                <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-cream-100/95 border-2 border-espresso shadow-sketch-sm">
+                  {['#FFD166', '#FF85A1', '#7DD3FC'].map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      aria-label={`สีไฟเย็น ${c}`}
+                      onClick={() => setSparklerColor(c)}
+                      className={`w-4 h-4 rounded-full border border-espresso ${
+                        sparklerColor === c ? 'ring-2 ring-crimson scale-110' : ''
+                      }`}
+                      style={{ backgroundColor: c }}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {/* Snowball Fight Mode Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.playPop(620);
+                  setSelectedItemId(null);
+                  setPlayMode((m) => (m === 'snowball' ? 'decorate' : 'snowball'));
+                }}
+                className={`px-2.5 py-1 text-[11px] font-bold sketch-pill ${
+                  playMode === 'snowball'
+                    ? 'bg-partner-sky text-espresso'
+                    : 'bg-cream-100/95 hover:bg-partner-sky/60 text-espresso'
+                }`}
+              >
+                ⛄ {playMode === 'snowball' ? 'หยุดปา' : 'ปาหิมะ'}
+              </button>
+
+              {/* DIY Gingerbread Cookie Baker */}
+              <button
+                type="button"
+                onClick={() => {
+                  soundEngine.playPop(660);
+                  setPlayMode('decorate');
+                  setSelectedItemId(null);
+                  setShowCookieModal(true);
+                }}
+                className="px-2.5 py-1 text-[11px] font-bold bg-cream-100/95 hover:bg-partner-love/50 text-espresso sketch-pill"
+              >
+                🍪 อบคุกกี้
+              </button>
+
               {historyStack.length > 0 && (
                 <button
                   type="button"
@@ -1101,7 +1541,25 @@ export default function App() {
           setActiveTab(t);
         }}
         lights={roomState.lights}
+        wallTheme={currentWallTheme}
+        treeStyle={currentTreeStyle}
+        windowView={currentWindowView}
+        fabricTheme={currentFabricTheme}
+        fireplaceStyle={currentFireplaceStyle}
+        sofaStyle={currentSofaStyle}
+        coupleAvatar={currentCoupleAvatar}
         onUpdateLights={handleUpdateLights}
+        onUpdateWallTheme={handleUpdateWallTheme}
+        onUpdateTreeStyle={handleUpdateTreeStyle}
+        onUpdateWindowView={handleUpdateWindowView}
+        onUpdateFabricTheme={handleUpdateFabricTheme}
+        onUpdateFireplaceStyle={handleUpdateFireplaceStyle}
+        onUpdateSofaStyle={handleUpdateSofaStyle}
+        onOpenAvatarModal={() => {
+          soundEngine.playPop(680);
+          setSelectedItemId(null);
+          setShowAvatarModal(true);
+        }}
         onStartDragItem={handleStartDragFromDrawer}
         onQuickPlaceItem={handleQuickPlaceFromDrawer}
       />
@@ -1171,7 +1629,31 @@ export default function App() {
           <PolaroidExport
             stageRef={stageRef}
             coupleLabel={coupleLabel}
+            wallTheme={currentWallTheme}
             onClose={() => setShowPolaroidExport(false)}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {showAvatarModal && (
+          <AvatarModal
+            config={currentCoupleAvatar}
+            petConfig={currentRoamingPet}
+            myName={myPlayer?.name || 'คุณ'}
+            partnerName={activePartner?.name || 'แฟน 💖'}
+            onChange={handleUpdateCoupleAvatar}
+            onChangePet={handleUpdateRoamingPet}
+            onClose={() => setShowAvatarModal(false)}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {showCookieModal && (
+          <CookieDecoratorModal
+            onClose={() => setShowCookieModal(false)}
+            onSaveCookie={handleSaveDiyCookie}
           />
         )}
       </AnimatePresence>

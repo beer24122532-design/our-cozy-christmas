@@ -426,6 +426,98 @@ class CozySoundEngine {
     whirr.stop(now + 0.4);
   }
 
+  /** Cute gentle cat meow-purr when petting the sleeping cat */
+  public playMeow(): void {
+    this.unlock();
+    if (!this.ctx || !this.sfxGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(760, now + 0.12);
+    osc.frequency.exponentialRampToValueAtTime(460, now + 0.34);
+
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.09, now + 0.04);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.36);
+
+    osc.connect(g);
+    g.connect(this.sfxGain);
+    osc.start(now);
+    osc.stop(now + 0.38);
+  }
+
+  /** Happy little corgi yip/bark when tapping the corgi */
+  public playWoof(): void {
+    this.unlock();
+    if (!this.ctx || !this.sfxGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    [0, 0.13].forEach((offset) => {
+      if (!this.ctx || !this.sfxGain) return;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      const t = now + offset;
+      osc.frequency.setValueAtTime(340, t);
+      osc.frequency.exponentialRampToValueAtTime(510, t + 0.045);
+      osc.frequency.exponentialRampToValueAtTime(240, t + 0.1);
+
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.11, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.11);
+
+      osc.connect(g);
+      g.connect(this.sfxGain);
+      osc.start(t);
+      osc.stop(t + 0.12);
+    });
+  }
+
+  /** Warm crackling whoosh when stoking the fireplace */
+  public playFireStoke(): void {
+    this.unlock();
+    if (!this.ctx || !this.sfxGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const len = Math.floor(this.ctx.sampleRate * 0.38);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      const env = Math.sin((i / len) * Math.PI);
+      ch[i] = (Math.random() * 2 - 1) * env;
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(520, now);
+    lp.frequency.exponentialRampToValueAtTime(1400, now + 0.15);
+    lp.frequency.exponentialRampToValueAtTime(320, now + 0.38);
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.18, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+
+    src.connect(lp);
+    lp.connect(g);
+    g.connect(this.sfxGain);
+    src.start(now);
+  }
+
+  /** Skip forward in the bundled Christmas playlist when tapping the vinyl player */
+  public skipPlaylistSegment(): void {
+    this.unlock();
+    this.playSparkle();
+    if (this.musicAudio && Number.isFinite(this.musicAudio.duration) && this.musicAudio.duration > 60) {
+      const nextTime = (this.musicAudio.currentTime + 65) % this.musicAudio.duration;
+      this.musicAudio.currentTime = nextTime;
+      if (this.musicAudio.paused && !this.muted && this.musicVolume > 0) {
+        this.musicAudio.play().catch(() => {});
+      }
+    }
+  }
+
   public dispose(): void {
     if (this.crackleTimer) window.clearTimeout(this.crackleTimer);
     if (this.musicAudio) {

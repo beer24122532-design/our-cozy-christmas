@@ -1,14 +1,49 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
-import { AmbianceMode, ItemType, LightsConfig, TabId, TwinkleMode } from '../types';
+import {
+  AmbianceMode,
+  CoupleAvatarConfig,
+  FABRIC_THEMES,
+  FabricThemeId,
+  FIREPLACE_STYLES,
+  FireplaceStyleId,
+  ItemCategory,
+  ItemType,
+  LightsConfig,
+  SOFA_STYLES,
+  SofaStyleId,
+  TabId,
+  TREE_STYLES,
+  TreeStyleId,
+  TwinkleMode,
+  WALL_THEMES,
+  WallThemeId,
+  WINDOW_VIEWS,
+  WindowViewId,
+} from '../types';
 import { CATALOG_ITEMS } from '../data/catalog';
 import { DecorationSVG } from './HandDrawnSVGs';
+import { ChibiCoupleSVG } from './ChibiCoupleSVG';
 
 interface DecorationDrawerProps {
   activeTab: TabId;
   onTabChange: (tab: TabId) => void;
   lights: LightsConfig;
+  wallTheme: WallThemeId;
+  treeStyle: TreeStyleId;
+  windowView: WindowViewId;
+  fabricTheme: FabricThemeId;
+  fireplaceStyle: FireplaceStyleId;
+  sofaStyle: SofaStyleId;
+  coupleAvatar: CoupleAvatarConfig;
   onUpdateLights: (patch: Partial<LightsConfig>) => void;
+  onUpdateWallTheme: (theme: WallThemeId) => void;
+  onUpdateTreeStyle: (style: TreeStyleId) => void;
+  onUpdateWindowView: (view: WindowViewId) => void;
+  onUpdateFabricTheme: (fabric: FabricThemeId) => void;
+  onUpdateFireplaceStyle: (style: FireplaceStyleId) => void;
+  onUpdateSofaStyle: (style: SofaStyleId) => void;
+  onOpenAvatarModal: () => void;
   onStartDragItem: (type: ItemType, e: React.PointerEvent) => void;
   onQuickPlaceItem: (type: ItemType) => void;
 }
@@ -19,15 +54,50 @@ const TABS: Array<{ id: TabId; label: string; badge: string }> = [
   { id: 'room', label: 'ตกแต่งห้อง', badge: '🎁' },
 ];
 
+type FilterId = 'all' | 'theme' | ItemCategory;
+
+const ORNAMENT_FILTERS: Array<{ id: FilterId; label: string }> = [
+  { id: 'all', label: 'ทั้งหมด' },
+  { id: 'toppers', label: '⭐ ยอดต้น' },
+  { id: 'baubles', label: '🔮 บอล/โบว์' },
+  { id: 'treats', label: '🍪 ขนม' },
+  { id: 'characters', label: '⛄ ตัวละคร' },
+];
+
+const ROOM_FILTERS: Array<{ id: FilterId; label: string }> = [
+  { id: 'all', label: 'ทั้งหมด' },
+  { id: 'theme', label: '🎨 ธีมห้อง & คู่รัก' },
+  { id: 'gifts', label: '🎁 ของขวัญ' },
+  { id: 'pets', label: '🐾 น้องสัตว์' },
+  { id: 'treats', label: '☕ ขนมอร่อย' },
+  { id: 'cozy', label: '🏡 ของแต่งบ้าน' },
+];
+
 export const DecorationDrawer: React.FC<DecorationDrawerProps> = ({
   activeTab,
   onTabChange,
   lights,
+  wallTheme,
+  treeStyle,
+  windowView,
+  fabricTheme,
+  fireplaceStyle,
+  sofaStyle,
+  coupleAvatar,
   onUpdateLights,
+  onUpdateWallTheme,
+  onUpdateTreeStyle,
+  onUpdateWindowView,
+  onUpdateFabricTheme,
+  onUpdateFireplaceStyle,
+  onUpdateSofaStyle,
+  onOpenAvatarModal,
   onStartDragItem,
   onQuickPlaceItem,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [categoryFilter, setCategoryFilter] = useState<FilterId>('all');
+
   const pointerTrackRef = useRef<{
     type: ItemType;
     pointerId: number;
@@ -37,24 +107,43 @@ export const DecorationDrawer: React.FC<DecorationDrawerProps> = ({
     mode: 'pending' | 'scroll' | 'drag';
   } | null>(null);
 
-  const visibleItems = useMemo(
-    () => CATALOG_ITEMS.filter((item) => item.tab === activeTab),
-    [activeTab]
-  );
+  const tabCounts = useMemo(() => {
+    const counts: Record<TabId, number> = { ornaments: 0, lights: 0, room: 0 };
+    for (const item of CATALOG_ITEMS) {
+      counts[item.tab] += 1;
+    }
+    return counts;
+  }, []);
 
-  // Reset horizontal scroll cleanly whenever switching tabs
+  const visibleItems = useMemo(() => {
+    if (categoryFilter === 'theme') return [];
+    return CATALOG_ITEMS.filter((item) => {
+      if (item.tab !== activeTab) return false;
+      if (categoryFilter === 'all') return true;
+      return item.category === categoryFilter;
+    });
+  }, [activeTab, categoryFilter]);
+
+  // Reset filter and horizontal scroll cleanly whenever switching tabs
   useEffect(() => {
+    setCategoryFilter('all');
     if (scrollRef.current) {
       scrollRef.current.scrollLeft = 0;
     }
   }, [activeTab]);
 
+  // Reset scroll cleanly when switching sub-filter
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollLeft = 0;
+    }
+  }, [categoryFilter]);
+
   const scrollTray = (dir: -1 | 1) => {
-    scrollRef.current?.scrollBy({ left: dir * 220, behavior: 'smooth' });
+    scrollRef.current?.scrollBy({ left: dir * 240, behavior: 'smooth' });
   };
 
   const handleCardPointerDown = (type: ItemType, e: React.PointerEvent) => {
-    // Only primary touch/mouse button
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     try {
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -105,12 +194,18 @@ export const DecorationDrawer: React.FC<DecorationDrawerProps> = ({
     const track = pointerTrackRef.current;
     if (!track || track.pointerId !== e.pointerId) return;
 
-    // Clean quick tap without dragging places the item in a cozy default spot!
     if (track.mode === 'pending') {
       onQuickPlaceItem(track.type);
     }
     pointerTrackRef.current = null;
   };
+
+  const activeFilters =
+    activeTab === 'ornaments'
+      ? ORNAMENT_FILTERS
+      : activeTab === 'room'
+        ? ROOM_FILTERS
+        : null;
 
   return (
     <section
@@ -118,7 +213,7 @@ export const DecorationDrawer: React.FC<DecorationDrawerProps> = ({
       className="relative z-30 w-full bg-cream-100 border-t-[2.5px] border-espresso paper-grain shrink-0 pb-[env(safe-area-inset-bottom)]"
     >
       {/* Hand-drawn Tab Header Strip */}
-      <div className="flex items-end justify-center gap-1.5 sm:gap-2.5 px-3 -mt-3.5 pt-0.5">
+      <div className="flex items-end justify-center gap-1.5 sm:gap-2.5 px-2.5 -mt-3.5 pt-0.5">
         {TABS.map((tab) => {
           const active = activeTab === tab.id;
           return (
@@ -126,14 +221,17 @@ export const DecorationDrawer: React.FC<DecorationDrawerProps> = ({
               key={tab.id}
               type="button"
               onClick={() => onTabChange(tab.id)}
-              className={`relative px-3.5 sm:px-5 py-1.5 text-xs sm:text-sm font-bold border-2 border-espresso rounded-t-2xl transition-all ${
+              className={`relative px-3 sm:px-4 py-1.5 text-xs sm:text-sm font-bold border-2 border-espresso rounded-t-2xl transition-all flex items-center gap-1 ${
                 active
                   ? 'bg-cream-100 text-espresso -mb-[2px] pb-2 z-10 shadow-[0_-2px_0_rgba(44,30,22,0.06)]'
                   : 'bg-cream-200 text-espresso-soft hover:bg-cream-300/80 mb-0.5'
               }`}
             >
-              <span className="mr-1">{tab.badge}</span>
-              {tab.label}
+              <span>{tab.badge}</span>
+              <span>{tab.label}</span>
+              <span className="text-[9.5px] px-1.5 py-0.2 rounded-full bg-cream-200/90 border border-espresso/40 leading-tight">
+                {tabCounts[tab.id]}
+              </span>
               {active && (
                 <span className="absolute left-3 right-3 bottom-0.5 h-[3px] rounded-full bg-crimson/70" />
               )}
@@ -145,8 +243,31 @@ export const DecorationDrawer: React.FC<DecorationDrawerProps> = ({
       {/* Border divider line behind tabs */}
       <div className="w-full h-[2px] bg-espresso/20" />
 
+      {/* Compact Sub-Category Quick Filter Strip for browsing 64 items effortlessly */}
+      {activeFilters && (
+        <div className="flex items-center justify-start sm:justify-center gap-1.5 overflow-x-auto no-scrollbar px-2.5 pt-1.5 pb-0.5">
+          {activeFilters.map((f) => {
+            const active = categoryFilter === f.id;
+            return (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setCategoryFilter(f.id)}
+                className={`shrink-0 px-2.5 py-0.5 text-[10px] sm:text-[11px] font-bold rounded-full border-[1.8px] border-espresso transition-all ${
+                  active
+                    ? 'bg-fairy-gold text-espresso shadow-[1px_1.5px_0px_#2C1E16]'
+                    : 'bg-cream-50/90 text-espresso-soft hover:bg-cream-200'
+                }`}
+              >
+                {f.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* Tray Container with Left/Right Arrows */}
-      <div className="relative flex items-center px-1.5 sm:px-3 py-2 sm:py-2.5">
+      <div className="relative flex items-center px-1.5 sm:px-3 py-1.5 sm:py-2">
         {/* Left scroll arrow */}
         <button
           type="button"
@@ -311,6 +432,208 @@ export const DecorationDrawer: React.FC<DecorationDrawerProps> = ({
 
               {/* Small vertical separator before draggable light props */}
               <div className="shrink-0 w-[2px] h-12 bg-espresso/20 rounded-full mx-0.5" />
+            </>
+          )}
+
+          {/* TAB 3 SPECIAL CONTROLS: Chibi Couple, Wall Color, Tree Style, Window View & Fabric Theme! */}
+          {activeTab === 'room' && (categoryFilter === 'all' || categoryFilter === 'theme') && (
+            <>
+              {/* 1. Chibi Couple Customizer Button Card */}
+              <button
+                type="button"
+                aria-label="แต่งตัวคู่รัก"
+                onClick={onOpenAvatarModal}
+                className="shrink-0 w-[94px] sm:w-[104px] h-[82px] sm:h-[88px] flex flex-col items-center justify-center gap-0.5 px-1.5 rounded-2xl border-2 border-espresso bg-[#FFE8EF] hover:bg-partner-love/70 shadow-sketch-sm transition-transform active:scale-95"
+              >
+                <div className="w-16 h-11 pointer-events-none flex items-center justify-center">
+                  <ChibiCoupleSVG config={coupleAvatar} />
+                </div>
+                <span className="text-[9.5px] sm:text-[10.5px] font-bold text-espresso whitespace-nowrap">
+                  👩‍❤️‍👨 แต่งตัวคู่รัก
+                </span>
+              </button>
+
+              {/* 2. Wall Color Swatches */}
+              <div
+                aria-label="เปลี่ยนสีผนังห้อง"
+                className="shrink-0 min-w-[132px] h-[82px] sm:h-[88px] flex flex-col justify-between px-2.5 py-1.5 rounded-2xl border-2 border-espresso bg-cream-50 shadow-sketch-sm"
+              >
+                <span className="text-[10px] font-bold text-espresso text-center whitespace-nowrap">
+                  🎨 สีผนังห้อง
+                </span>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {WALL_THEMES.map((t) => {
+                    const active = wallTheme === t.id;
+                    const isDark = t.id === 'midnight-pine';
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        title={`สีผนัง: ${t.label}`}
+                        aria-label={`เปลี่ยนสีผนังเป็น${t.label}`}
+                        onClick={() => onUpdateWallTheme(t.id)}
+                        className={`w-6 h-6 rounded-full border-2 border-espresso flex items-center justify-center text-[10px] font-bold transition-transform active:scale-90 ${
+                          active ? 'ring-2 ring-crimson scale-110' : 'hover:scale-105'
+                        }`}
+                        style={{
+                          backgroundColor: t.swatch,
+                          color: isDark ? '#FFFDF7' : '#2C1E16',
+                        }}
+                      >
+                        {active ? '✓' : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 3. Tree Style Selector */}
+              <div
+                aria-label="เปลี่ยนสไตล์ต้นคริสต์มาส"
+                className="shrink-0 h-[82px] sm:h-[88px] flex flex-col justify-between px-2.5 py-1.5 rounded-2xl border-2 border-espresso bg-cream-50 shadow-sketch-sm"
+              >
+                <span className="text-[10px] font-bold text-espresso text-center whitespace-nowrap">
+                  🌲 สไตล์ต้นไม้
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {TREE_STYLES.map((st) => {
+                    const active = treeStyle === st.id;
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        title={st.label}
+                        aria-label={`เปลี่ยนต้นไม้เป็น${st.label}`}
+                        onClick={() => onUpdateTreeStyle(st.id)}
+                        className={`w-7 h-7 rounded-full border-2 border-espresso flex items-center justify-center text-[11px] font-bold transition-transform active:scale-90 ${
+                          active ? 'ring-2 ring-crimson scale-110' : 'hover:scale-105'
+                        }`}
+                        style={{
+                          backgroundColor: st.swatch,
+                          color: st.id === 'classic-pine' ? '#FFFDF7' : '#2C1E16',
+                        }}
+                      >
+                        {active ? '✓' : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 4. Window View Selector */}
+              <div
+                aria-label="เปลี่ยนวิวหน้าต่าง"
+                className="shrink-0 h-[82px] sm:h-[88px] flex flex-col justify-between px-2.5 py-1.5 rounded-2xl border-2 border-espresso bg-cream-50 shadow-sketch-sm"
+              >
+                <span className="text-[10px] font-bold text-espresso text-center whitespace-nowrap">
+                  🪟 วิวหน้าต่าง
+                </span>
+                <div className="grid grid-cols-2 gap-1">
+                  {WINDOW_VIEWS.map((v) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      aria-label={`เปลี่ยนวิวหน้าต่างเป็น${v.label}`}
+                      onClick={() => onUpdateWindowView(v.id)}
+                      className={`px-1.5 py-0.5 text-[9.5px] font-bold rounded-lg border-[1.6px] border-espresso whitespace-nowrap transition-colors ${
+                        windowView === v.id
+                          ? 'bg-partner-sky text-espresso'
+                          : 'bg-cream-200/70 text-espresso-soft hover:bg-cream-200'
+                      }`}
+                    >
+                      {v.icon} {v.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 5. Rug / Curtain / Sofa Fabric Palette */}
+              <div
+                aria-label="เปลี่ยนสีพรม ผ้าม่าน และโซฟา"
+                className="shrink-0 h-[82px] sm:h-[88px] flex flex-col justify-between px-2.5 py-1.5 rounded-2xl border-2 border-espresso bg-cream-50 shadow-sketch-sm"
+              >
+                <span className="text-[10px] font-bold text-espresso text-center whitespace-nowrap">
+                  🧶 พรม/ม่าน/โซฟา
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {FABRIC_THEMES.map((f) => {
+                    const active = fabricTheme === f.id;
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        title={`โทนผ้า: ${f.label}`}
+                        aria-label={`เปลี่ยนโทนผ้าเป็น${f.label}`}
+                        onClick={() => onUpdateFabricTheme(f.id)}
+                        className={`w-6 h-6 rounded-full border-2 border-espresso flex items-center justify-center text-[10px] font-bold text-white transition-transform active:scale-90 ${
+                          active ? 'ring-2 ring-fairy-gold scale-110' : 'hover:scale-105'
+                        }`}
+                        style={{ backgroundColor: f.swatch }}
+                      >
+                        {active ? '✓' : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 6. Fireplace Style Selector */}
+              <div
+                aria-label="เปลี่ยนสไตล์เตาผิง"
+                className="shrink-0 h-[82px] sm:h-[88px] flex flex-col justify-between px-2.5 py-1.5 rounded-2xl border-2 border-espresso bg-cream-50 shadow-sketch-sm"
+              >
+                <span className="text-[10px] font-bold text-espresso text-center whitespace-nowrap">
+                  🔥 แบบเตาผิง
+                </span>
+                <div className="flex items-center gap-1">
+                  {FIREPLACE_STYLES.map((fp) => (
+                    <button
+                      key={fp.id}
+                      type="button"
+                      aria-label={`เปลี่ยนเตาผิงเป็น${fp.label}`}
+                      onClick={() => onUpdateFireplaceStyle(fp.id)}
+                      className={`px-1.5 py-1 text-[9.5px] font-bold rounded-xl border-[1.6px] border-espresso whitespace-nowrap transition-colors ${
+                        fireplaceStyle === fp.id
+                          ? 'bg-fairy-gold text-espresso'
+                          : 'bg-cream-200/70 text-espresso-soft hover:bg-cream-200'
+                      }`}
+                    >
+                      {fp.icon} {fp.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 7. Sofa / Chair Style Selector */}
+              <div
+                aria-label="เปลี่ยนแบบโซฟา"
+                className="shrink-0 h-[82px] sm:h-[88px] flex flex-col justify-between px-2.5 py-1.5 rounded-2xl border-2 border-espresso bg-cream-50 shadow-sketch-sm"
+              >
+                <span className="text-[10px] font-bold text-espresso text-center whitespace-nowrap">
+                  🛋️ แบบโซฟา
+                </span>
+                <div className="flex items-center gap-1">
+                  {SOFA_STYLES.map((sf) => (
+                    <button
+                      key={sf.id}
+                      type="button"
+                      aria-label={`เปลี่ยนโซฟาเป็น${sf.label}`}
+                      onClick={() => onUpdateSofaStyle(sf.id)}
+                      className={`px-1.5 py-1 text-[9.5px] font-bold rounded-xl border-[1.6px] border-espresso whitespace-nowrap transition-colors ${
+                        sofaStyle === sf.id
+                          ? 'bg-partner-love text-espresso'
+                          : 'bg-cream-200/70 text-espresso-soft hover:bg-cream-200'
+                      }`}
+                    >
+                      {sf.icon} {sf.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {categoryFilter === 'all' && (
+                <div className="shrink-0 w-[2px] h-12 bg-espresso/20 rounded-full mx-0.5" />
+              )}
             </>
           )}
 

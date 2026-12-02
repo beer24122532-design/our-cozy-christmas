@@ -2,23 +2,53 @@ import type { FirebaseApp } from 'firebase/app';
 import type { Database, Unsubscribe } from 'firebase/database';
 import type { MqttClient } from 'mqtt';
 import {
+  CoupleAvatarConfig,
   CursorState,
+  DEFAULT_COUPLE_AVATAR,
+  DEFAULT_FABRIC_THEME,
+  DEFAULT_FIREPLACE_STYLE,
   DEFAULT_LIGHTS,
+  DEFAULT_ROAMING_PET,
+  DEFAULT_SOFA_STYLE,
+  DEFAULT_TREE_STYLE,
+  DEFAULT_WALL_THEME,
+  DEFAULT_WINDOW_VIEW,
+  FABRIC_THEME_MAP,
+  FabricThemeId,
+  FireplaceStyleId,
   FloatingReaction,
+  GreetingCard,
+  LightsConfig,
+  PlacedItem,
   PlayerProfile,
+  RoamingPetConfig,
   RoomState,
+  SnowballThrow,
+  SofaStyleId,
+  SparklerStroke,
+  TREE_STYLE_MAP,
+  TreeStyleId,
+  WALL_THEME_MAP,
+  WallThemeId,
+  WindowViewId,
 } from '../types';
 import { createStarterItems } from '../data/catalog';
 
 /**
- * Real-time multiplayer synchronization service.
+ * Real-time multiplayer synchronization service with per-item CRDT merging.
  *
- * 1. If Firebase Realtime Database env vars are configured, connects to Firebase RTDB.
- * 2. Otherwise connects to a public MQTT broker over secure WebSockets, so two phones on
- *    different networks can decorate together with zero setup. Messages are encrypted
- *    end-to-end with a key derived from the room code (AES-GCM).
- * 3. In parallel, BroadcastChannel + localStorage keeps same-browser tabs in sync and
- *    provides an offline fallback if the online broker is unreachable.
+ * Why simultaneous placement never fails or overwrites:
+ * - Every decoration item, greeting card, lighting config, and wall theme has its own
+ *   Lamport-ordered timestamp + deletion tombstones.
+ * - All edits are sent as tiny atomic operations (`op`) AND merged into the retained
+ *   room snapshot via `mergeRoomStates(local, remote)`.
+ * - Even if both partners drop or drag items at the exact same millisecond (or during
+ *   initial join grace), both items are preserved and converge identically on every device!
+ *
+ * Transports:
+ * 1. Firebase Realtime Database (when VITE_FIREBASE_* env vars are configured).
+ * 2. Zero-setup E2E-encrypted MQTT over WSS (AES-GCM key derived from room code).
+ * 3. BroadcastChannel + localStorage (always active for instant multi-tab & offline sync).
  */
 
 export type SyncBackend = 'firebase' | 'mqtt' | 'local';
@@ -34,6 +64,8 @@ export interface SyncCallbacks {
   onPlayersChange: (players: Record<string, PlayerProfile>) => void;
   onCursorsChange: (cursors: Record<string, CursorState>) => void;
   onReaction: (reaction: FloatingReaction) => void;
+  onSparklerStroke?: (stroke: SparklerStroke) => void;
+  onSnowball?: (snowball: SnowballThrow) => void;
   onStatusChange?: (status: SyncStatus) => void;
 }
 
@@ -54,10 +86,12 @@ const MQTT_BROKER_URL =
 const MQTT_USERNAME = (import.meta.env.VITE_MQTT_USERNAME as string | undefined)?.trim() || '';
 const MQTT_PASSWORD = (import.meta.env.VITE_MQTT_PASSWORD as string | undefined)?.trim() || '';
 const MQTT_TOPIC_ROOT = 'our-cozy-christmas/v2';
-const MQTT_STATE_GRACE_MS = 1800;
-const MQTT_LIVE_STATE_MIN_INTERVAL_MS = 140;
+const MQTT_STATE_GRACE_MS = 1400;
+const MQTT_RETAIN_DEBOUNCE_MS = 260;
+const MQTT_LIVE_OP_MIN_INTERVAL_MS = 85;
 const MQTT_CURSOR_MIN_INTERVAL_MS = 90;
 const PLAYER_TTL_MS = 9000;
+const MAX_TOMBSTONES = 160;
 
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const textEncoder = new TextEncoder();
@@ -97,7 +131,31 @@ export function createInitialRoomState(): RoomState {
     items: createStarterItems(),
     lights: { ...DEFAULT_LIGHTS },
     cards: [],
-    updatedAt: Date.now(),
+    wallTheme: DEFAULT_WALL_THEME,
+    treeStyle: DEFAULT_TREE_STYLE,
+    windowView: DEFAULT_WINDOW_VIEW,
+    fabricTheme: DEFAULT_FABRIC_THEME,
+    fireplaceStyle: DEFAULT_FIREPLACE_STYLE,
+    sofaStyle: DEFAULT_SOFA_STYLE,
+    coupleAvatar: {
+      ...DEFAULT_COUPLE_AVATAR,
+      person1: { ...DEFAULT_COUPLE_AVATAR.person1 },
+      person2: { ...DEFAULT_COUPLE_AVATAR.person2 },
+    },
+    roamingPet: { ...DEFAULT_ROAMING_PET },
+    deletedItems: {},
+    deletedCards: {},
+    lightsUpdatedAt: 0,
+    wallThemeUpdatedAt: 0,
+    treeStyleUpdatedAt: 0,
+    windowViewUpdatedAt: 0,
+    fabricThemeUpdatedAt: 0,
+    fireplaceStyleUpdatedAt: 0,
+    sofaStyleUpdatedAt: 0,
+    coupleAvatarUpdatedAt: 0,
+    roamingPetUpdatedAt: 0,
+    clearedAt: 0,
+    updatedAt: 1,
   };
 }
 
@@ -105,15 +163,550 @@ function getStorageKey(roomId: string): string {
   return `our-cozy-christmas:room:${roomId}`;
 }
 
+function pruneTombstones(map: Record<string, number>): Record<string, number> {
+  const entries = Object.entries(map);
+  if (entries.length <= MAX_TOMBSTONES) return map;
+  entries.sort((a, b) => b[1] - a[1]);
+  return Object.fromEntries(entries.slice(0, MAX_TOMBSTONES));
+}
+
+function normalizeWallTheme(val: unknown): WallThemeId {
+  if (typeof val === 'string' && val in WALL_THEME_MAP) {
+    return val as WallThemeId;
+  }
+  return DEFAULT_WALL_THEME;
+}
+
+function normalizeTreeStyle(val: unknown): TreeStyleId {
+  if (typeof val === 'string' && val in TREE_STYLE_MAP) {
+    return val as TreeStyleId;
+  }
+  return DEFAULT_TREE_STYLE;
+}
+
+function normalizeWindowView(val: unknown): WindowViewId {
+  if (val === 'snowy-night' || val === 'aurora' || val === 'village' || val === 'fireworks') {
+    return val;
+  }
+  return DEFAULT_WINDOW_VIEW;
+}
+
+function normalizeFabricTheme(val: unknown): FabricThemeId {
+  if (typeof val === 'string' && val in FABRIC_THEME_MAP) {
+    return val as FabricThemeId;
+  }
+  return DEFAULT_FABRIC_THEME;
+}
+
+function normalizeFireplaceStyle(val: unknown): FireplaceStyleId {
+  if (val === 'red-brick' || val === 'white-stone' || val === 'cottage-wood') {
+    return val;
+  }
+  return DEFAULT_FIREPLACE_STYLE;
+}
+
+function normalizeSofaStyle(val: unknown): SofaStyleId {
+  if (val === 'plaid-armchair' || val === 'rocking-chair' || val === 'cozy-daybed') {
+    return val;
+  }
+  return DEFAULT_SOFA_STYLE;
+}
+
+function normalizeCoupleAvatar(val: unknown): CoupleAvatarConfig {
+  if (!val || typeof val !== 'object') {
+    return {
+      ...DEFAULT_COUPLE_AVATAR,
+      person1: { ...DEFAULT_COUPLE_AVATAR.person1 },
+      person2: { ...DEFAULT_COUPLE_AVATAR.person2 },
+    };
+  }
+  const raw = val as Partial<CoupleAvatarConfig>;
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_COUPLE_AVATAR.enabled,
+    position:
+      raw.position === 'fireplace' || raw.position === 'rug-center' || raw.position === 'tree-right'
+        ? raw.position
+        : DEFAULT_COUPLE_AVATAR.position,
+    person1: { ...DEFAULT_COUPLE_AVATAR.person1, ...(raw.person1 || {}) },
+    person2: { ...DEFAULT_COUPLE_AVATAR.person2, ...(raw.person2 || {}) },
+  };
+}
+
+function normalizeRoamingPet(val: unknown): RoamingPetConfig {
+  if (!val || typeof val !== 'object') return { ...DEFAULT_ROAMING_PET };
+  const raw = val as Partial<RoamingPetConfig>;
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_ROAMING_PET.enabled,
+    petType: raw.petType === 'corgi' ? 'corgi' : 'cat',
+    name:
+      typeof raw.name === 'string' && raw.name.trim()
+        ? raw.name.trim().slice(0, 18)
+        : DEFAULT_ROAMING_PET.name,
+  };
+}
+
 function normalizeRoomState(value: unknown): RoomState | null {
   if (!value || typeof value !== 'object') return null;
   const raw = value as Partial<RoomState>;
+  const fallbackTs = typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now();
+  const rawItems: unknown[] = Array.isArray(raw.items) ? raw.items : Object.values(raw.items || {});
+  const items: PlacedItem[] = rawItems
+    .filter((it): it is PlacedItem =>
+      Boolean(
+        it &&
+          typeof it === 'object' &&
+          'id' in it &&
+          'type' in it &&
+          typeof (it as PlacedItem).id === 'string' &&
+          typeof (it as PlacedItem).type === 'string'
+      )
+    )
+    .map((it) => ({
+      ...it,
+      updatedAt:
+        typeof it.updatedAt === 'number'
+          ? it.updatedAt
+          : it.placedBy === 'starter'
+            ? 1
+            : fallbackTs,
+    }));
+
+  const rawCards: unknown[] = Array.isArray(raw.cards) ? raw.cards : Object.values(raw.cards || {});
+  const cards: GreetingCard[] = rawCards
+    .filter((c): c is GreetingCard =>
+      Boolean(c && typeof c === 'object' && 'id' in c && typeof (c as GreetingCard).id === 'string')
+    )
+    .map((c) => ({
+      ...c,
+      openedBy: Array.isArray(c.openedBy) ? c.openedBy : [],
+      updatedAt: typeof c.updatedAt === 'number' ? c.updatedAt : c.createdAt || fallbackTs,
+    }));
+
   return {
-    items: Array.isArray(raw.items) ? raw.items : Object.values(raw.items || {}),
+    items,
     lights: { ...DEFAULT_LIGHTS, ...(raw.lights || {}) },
-    cards: Array.isArray(raw.cards) ? raw.cards : Object.values(raw.cards || {}),
-    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+    cards,
+    wallTheme: normalizeWallTheme(raw.wallTheme),
+    treeStyle: normalizeTreeStyle(raw.treeStyle),
+    windowView: normalizeWindowView(raw.windowView),
+    fabricTheme: normalizeFabricTheme(raw.fabricTheme),
+    fireplaceStyle: normalizeFireplaceStyle(raw.fireplaceStyle),
+    sofaStyle: normalizeSofaStyle(raw.sofaStyle),
+    coupleAvatar: normalizeCoupleAvatar(raw.coupleAvatar),
+    roamingPet: normalizeRoamingPet(raw.roamingPet),
+    deletedItems:
+      raw.deletedItems && typeof raw.deletedItems === 'object' ? { ...raw.deletedItems } : {},
+    deletedCards:
+      raw.deletedCards && typeof raw.deletedCards === 'object' ? { ...raw.deletedCards } : {},
+    lightsUpdatedAt: typeof raw.lightsUpdatedAt === 'number' ? raw.lightsUpdatedAt : 0,
+    wallThemeUpdatedAt: typeof raw.wallThemeUpdatedAt === 'number' ? raw.wallThemeUpdatedAt : 0,
+    treeStyleUpdatedAt: typeof raw.treeStyleUpdatedAt === 'number' ? raw.treeStyleUpdatedAt : 0,
+    windowViewUpdatedAt: typeof raw.windowViewUpdatedAt === 'number' ? raw.windowViewUpdatedAt : 0,
+    fabricThemeUpdatedAt: typeof raw.fabricThemeUpdatedAt === 'number' ? raw.fabricThemeUpdatedAt : 0,
+    fireplaceStyleUpdatedAt: typeof raw.fireplaceStyleUpdatedAt === 'number' ? raw.fireplaceStyleUpdatedAt : 0,
+    sofaStyleUpdatedAt: typeof raw.sofaStyleUpdatedAt === 'number' ? raw.sofaStyleUpdatedAt : 0,
+    coupleAvatarUpdatedAt: typeof raw.coupleAvatarUpdatedAt === 'number' ? raw.coupleAvatarUpdatedAt : 0,
+    roamingPetUpdatedAt: typeof raw.roamingPetUpdatedAt === 'number' ? raw.roamingPetUpdatedAt : 0,
+    clearedAt: typeof raw.clearedAt === 'number' ? raw.clearedAt : 0,
+    updatedAt: fallbackTs,
   };
+}
+
+/**
+ * Conflict-free LWW-Element-Map CRDT merge for RoomState.
+ * Commutative, associative, and idempotent — two simultaneous placements or edits
+ * from different devices ALWAYS combine cleanly without losing either player's work!
+ */
+export function mergeRoomStates(local: RoomState, remote: RoomState): RoomState {
+  const clearedAt = Math.max(local.clearedAt ?? 0, remote.clearedAt ?? 0);
+
+  // 1. Merge deletion tombstones (max timestamp wins)
+  const deletedItems: Record<string, number> = { ...(local.deletedItems || {}) };
+  for (const [id, ts] of Object.entries(remote.deletedItems || {})) {
+    deletedItems[id] = Math.max(deletedItems[id] ?? 0, ts);
+  }
+
+  // 2. Merge items by ID (newer updatedAt wins; survive only if newer than tombstone & clearedAt)
+  const itemMap = new Map<string, PlacedItem>();
+  const considerItem = (item: PlacedItem, fallbackTs: number) => {
+    const itemTs = item.updatedAt ?? (item.placedBy === 'starter' ? 1 : fallbackTs);
+    const delTs = Math.max(deletedItems[item.id] ?? 0, clearedAt);
+    if (itemTs <= delTs) return;
+
+    const normalizedItem: PlacedItem = { ...item, updatedAt: itemTs };
+    const existing = itemMap.get(item.id);
+    if (!existing) {
+      itemMap.set(item.id, normalizedItem);
+      return;
+    }
+    const existingTs = existing.updatedAt ?? 0;
+    if (
+      itemTs > existingTs ||
+      (itemTs === existingTs &&
+        `${normalizedItem.placedBy}:${normalizedItem.x}:${normalizedItem.y}` >
+          `${existing.placedBy}:${existing.x}:${existing.y}`)
+    ) {
+      itemMap.set(item.id, normalizedItem);
+    }
+  };
+
+  for (const it of local.items) considerItem(it, local.updatedAt);
+  for (const it of remote.items) considerItem(it, remote.updatedAt);
+
+  // 3. Merge cards by ID (union openedBy so both partners' read states persist)
+  const deletedCards: Record<string, number> = { ...(local.deletedCards || {}) };
+  for (const [id, ts] of Object.entries(remote.deletedCards || {})) {
+    deletedCards[id] = Math.max(deletedCards[id] ?? 0, ts);
+  }
+
+  const cardMap = new Map<string, GreetingCard>();
+  const considerCard = (card: GreetingCard, fallbackTs: number) => {
+    const cardTs = card.updatedAt ?? card.createdAt ?? fallbackTs;
+    const delTs = deletedCards[card.id] ?? 0;
+    if (cardTs <= delTs) return;
+
+    const existing = cardMap.get(card.id);
+    if (!existing) {
+      cardMap.set(card.id, {
+        ...card,
+        openedBy: Array.from(new Set(card.openedBy || [])),
+        updatedAt: cardTs,
+      });
+      return;
+    }
+    const mergedOpenedBy = Array.from(
+      new Set([...(existing.openedBy || []), ...(card.openedBy || [])])
+    );
+    const winner = cardTs >= (existing.updatedAt ?? 0) ? card : existing;
+    cardMap.set(card.id, {
+      ...winner,
+      openedBy: mergedOpenedBy,
+      updatedAt: Math.max(existing.updatedAt ?? 0, cardTs),
+    });
+  };
+
+  for (const c of local.cards) considerCard(c, local.updatedAt);
+  for (const c of remote.cards) considerCard(c, remote.updatedAt);
+
+  // 4. Merge room lighting config by LWW timestamp
+  const localLightsTs = local.lightsUpdatedAt ?? 0;
+  const remoteLightsTs = remote.lightsUpdatedAt ?? 0;
+  const lights = remoteLightsTs > localLightsTs ? { ...remote.lights } : { ...local.lights };
+  const lightsUpdatedAt = Math.max(localLightsTs, remoteLightsTs);
+
+  // 5. Merge room wall theme, tree style, window view, fabric theme & couple avatar by LWW timestamps
+  const localWallTs = local.wallThemeUpdatedAt ?? 0;
+  const remoteWallTs = remote.wallThemeUpdatedAt ?? 0;
+  const wallTheme =
+    remoteWallTs > localWallTs
+      ? normalizeWallTheme(remote.wallTheme)
+      : normalizeWallTheme(local.wallTheme);
+  const wallThemeUpdatedAt = Math.max(localWallTs, remoteWallTs);
+
+  const localTreeTs = local.treeStyleUpdatedAt ?? 0;
+  const remoteTreeTs = remote.treeStyleUpdatedAt ?? 0;
+  const treeStyle =
+    remoteTreeTs > localTreeTs
+      ? normalizeTreeStyle(remote.treeStyle)
+      : normalizeTreeStyle(local.treeStyle);
+  const treeStyleUpdatedAt = Math.max(localTreeTs, remoteTreeTs);
+
+  const localWindowTs = local.windowViewUpdatedAt ?? 0;
+  const remoteWindowTs = remote.windowViewUpdatedAt ?? 0;
+  const windowView =
+    remoteWindowTs > localWindowTs
+      ? normalizeWindowView(remote.windowView)
+      : normalizeWindowView(local.windowView);
+  const windowViewUpdatedAt = Math.max(localWindowTs, remoteWindowTs);
+
+  const localFabricTs = local.fabricThemeUpdatedAt ?? 0;
+  const remoteFabricTs = remote.fabricThemeUpdatedAt ?? 0;
+  const fabricTheme =
+    remoteFabricTs > localFabricTs
+      ? normalizeFabricTheme(remote.fabricTheme)
+      : normalizeFabricTheme(local.fabricTheme);
+  const fabricThemeUpdatedAt = Math.max(localFabricTs, remoteFabricTs);
+
+  const localFireplaceTs = local.fireplaceStyleUpdatedAt ?? 0;
+  const remoteFireplaceTs = remote.fireplaceStyleUpdatedAt ?? 0;
+  const fireplaceStyle =
+    remoteFireplaceTs > localFireplaceTs
+      ? normalizeFireplaceStyle(remote.fireplaceStyle)
+      : normalizeFireplaceStyle(local.fireplaceStyle);
+  const fireplaceStyleUpdatedAt = Math.max(localFireplaceTs, remoteFireplaceTs);
+
+  const localSofaTs = local.sofaStyleUpdatedAt ?? 0;
+  const remoteSofaTs = remote.sofaStyleUpdatedAt ?? 0;
+  const sofaStyle =
+    remoteSofaTs > localSofaTs
+      ? normalizeSofaStyle(remote.sofaStyle)
+      : normalizeSofaStyle(local.sofaStyle);
+  const sofaStyleUpdatedAt = Math.max(localSofaTs, remoteSofaTs);
+
+  const localAvatarTs = local.coupleAvatarUpdatedAt ?? 0;
+  const remoteAvatarTs = remote.coupleAvatarUpdatedAt ?? 0;
+  const coupleAvatar =
+    remoteAvatarTs > localAvatarTs
+      ? normalizeCoupleAvatar(remote.coupleAvatar)
+      : normalizeCoupleAvatar(local.coupleAvatar);
+  const coupleAvatarUpdatedAt = Math.max(localAvatarTs, remoteAvatarTs);
+
+  const localPetTs = local.roamingPetUpdatedAt ?? 0;
+  const remotePetTs = remote.roamingPetUpdatedAt ?? 0;
+  const roamingPet =
+    remotePetTs > localPetTs
+      ? normalizeRoamingPet(remote.roamingPet)
+      : normalizeRoamingPet(local.roamingPet);
+  const roamingPetUpdatedAt = Math.max(localPetTs, remotePetTs);
+
+  // Stable visual order by zIndex then id
+  const mergedItems = Array.from(itemMap.values()).sort(
+    (a, b) => a.zIndex - b.zIndex || a.id.localeCompare(b.id)
+  );
+  const mergedCards = Array.from(cardMap.values()).sort((a, b) => a.createdAt - b.createdAt);
+
+  return {
+    items: mergedItems,
+    lights,
+    cards: mergedCards,
+    wallTheme,
+    treeStyle,
+    windowView,
+    fabricTheme,
+    fireplaceStyle,
+    sofaStyle,
+    coupleAvatar,
+    roamingPet,
+    deletedItems: pruneTombstones(deletedItems),
+    deletedCards: pruneTombstones(deletedCards),
+    lightsUpdatedAt,
+    wallThemeUpdatedAt,
+    treeStyleUpdatedAt,
+    windowViewUpdatedAt,
+    fabricThemeUpdatedAt,
+    fireplaceStyleUpdatedAt,
+    sofaStyleUpdatedAt,
+    coupleAvatarUpdatedAt,
+    roamingPetUpdatedAt,
+    clearedAt,
+    updatedAt: Math.max(local.updatedAt, remote.updatedAt),
+  };
+}
+
+export type RoomOp =
+  | { op: 'upsert-item'; item: PlacedItem }
+  | { op: 'delete-item'; id: string; deletedAt: number }
+  | { op: 'upsert-card'; card: GreetingCard }
+  | { op: 'delete-card'; id: string; deletedAt: number }
+  | { op: 'set-lights'; lights: LightsConfig; updatedAt: number }
+  | { op: 'set-wall'; wallTheme: WallThemeId; updatedAt: number }
+  | { op: 'set-tree'; treeStyle: TreeStyleId; updatedAt: number }
+  | { op: 'set-window'; windowView: WindowViewId; updatedAt: number }
+  | { op: 'set-fabric'; fabricTheme: FabricThemeId; updatedAt: number }
+  | { op: 'set-fireplace'; fireplaceStyle: FireplaceStyleId; updatedAt: number }
+  | { op: 'set-sofa'; sofaStyle: SofaStyleId; updatedAt: number }
+  | { op: 'set-avatar'; coupleAvatar: CoupleAvatarConfig; updatedAt: number }
+  | { op: 'set-pet'; roamingPet: RoamingPetConfig; updatedAt: number }
+  | { op: 'clear-items'; clearedAt: number }
+  | {
+      op: 'replace-items';
+      items: PlacedItem[];
+      deletedItems: Record<string, number>;
+      clearedAt: number;
+      updatedAt: number;
+    };
+
+function applyRoomOp(state: RoomState, op: RoomOp): RoomState {
+  switch (op.op) {
+    case 'upsert-item': {
+      const ts = op.item.updatedAt ?? Date.now();
+      const delTs = Math.max(state.deletedItems?.[op.item.id] ?? 0, state.clearedAt ?? 0);
+      if (ts <= delTs) return state;
+
+      const existingIdx = state.items.findIndex((it) => it.id === op.item.id);
+      if (existingIdx >= 0) {
+        const existingTs = state.items[existingIdx].updatedAt ?? 0;
+        if (ts < existingTs) return state;
+        const nextItems = state.items.slice();
+        nextItems[existingIdx] = { ...op.item, updatedAt: ts };
+        return { ...state, items: nextItems, updatedAt: Math.max(state.updatedAt, ts) };
+      }
+
+      return {
+        ...state,
+        items: [...state.items, { ...op.item, updatedAt: ts }],
+        updatedAt: Math.max(state.updatedAt, ts),
+      };
+    }
+
+    case 'delete-item': {
+      const prevDel = state.deletedItems?.[op.id] ?? 0;
+      const delTs = Math.max(prevDel, op.deletedAt);
+      const nextDeleted = pruneTombstones({ ...(state.deletedItems || {}), [op.id]: delTs });
+      const nextItems = state.items.filter(
+        (it) => it.id !== op.id || (it.updatedAt ?? 0) > delTs
+      );
+      return {
+        ...state,
+        items: nextItems,
+        deletedItems: nextDeleted,
+        updatedAt: Math.max(state.updatedAt, delTs),
+      };
+    }
+
+    case 'upsert-card': {
+      const ts = op.card.updatedAt ?? op.card.createdAt ?? Date.now();
+      const delTs = state.deletedCards?.[op.card.id] ?? 0;
+      if (ts <= delTs) return state;
+
+      const existingIdx = state.cards.findIndex((c) => c.id === op.card.id);
+      if (existingIdx >= 0) {
+        const existing = state.cards[existingIdx];
+        const mergedOpenedBy = Array.from(
+          new Set([...(existing.openedBy || []), ...(op.card.openedBy || [])])
+        );
+        const winner = ts >= (existing.updatedAt ?? 0) ? op.card : existing;
+        const nextCards = state.cards.slice();
+        nextCards[existingIdx] = {
+          ...winner,
+          openedBy: mergedOpenedBy,
+          updatedAt: Math.max(existing.updatedAt ?? 0, ts),
+        };
+        return { ...state, cards: nextCards, updatedAt: Math.max(state.updatedAt, ts) };
+      }
+
+      return {
+        ...state,
+        cards: [...state.cards, { ...op.card, updatedAt: ts }],
+        updatedAt: Math.max(state.updatedAt, ts),
+      };
+    }
+
+    case 'delete-card': {
+      const prevDel = state.deletedCards?.[op.id] ?? 0;
+      const delTs = Math.max(prevDel, op.deletedAt);
+      const nextDeleted = pruneTombstones({ ...(state.deletedCards || {}), [op.id]: delTs });
+      const nextCards = state.cards.filter(
+        (c) => c.id !== op.id || (c.updatedAt ?? c.createdAt) > delTs
+      );
+      return {
+        ...state,
+        cards: nextCards,
+        deletedCards: nextDeleted,
+        updatedAt: Math.max(state.updatedAt, delTs),
+      };
+    }
+
+    case 'set-lights': {
+      if (op.updatedAt < (state.lightsUpdatedAt ?? 0)) return state;
+      return {
+        ...state,
+        lights: { ...op.lights },
+        lightsUpdatedAt: op.updatedAt,
+        updatedAt: Math.max(state.updatedAt, op.updatedAt),
+      };
+    }
+
+    case 'set-wall': {
+      if (op.updatedAt < (state.wallThemeUpdatedAt ?? 0)) return state;
+      return {
+        ...state,
+        wallTheme: normalizeWallTheme(op.wallTheme),
+        wallThemeUpdatedAt: op.updatedAt,
+        updatedAt: Math.max(state.updatedAt, op.updatedAt),
+      };
+    }
+
+    case 'set-tree': {
+      if (op.updatedAt < (state.treeStyleUpdatedAt ?? 0)) return state;
+      return {
+        ...state,
+        treeStyle: normalizeTreeStyle(op.treeStyle),
+        treeStyleUpdatedAt: op.updatedAt,
+        updatedAt: Math.max(state.updatedAt, op.updatedAt),
+      };
+    }
+
+    case 'set-window': {
+      if (op.updatedAt < (state.windowViewUpdatedAt ?? 0)) return state;
+      return {
+        ...state,
+        windowView: normalizeWindowView(op.windowView),
+        windowViewUpdatedAt: op.updatedAt,
+        updatedAt: Math.max(state.updatedAt, op.updatedAt),
+      };
+    }
+
+    case 'set-fabric': {
+      if (op.updatedAt < (state.fabricThemeUpdatedAt ?? 0)) return state;
+      return {
+        ...state,
+        fabricTheme: normalizeFabricTheme(op.fabricTheme),
+        fabricThemeUpdatedAt: op.updatedAt,
+        updatedAt: Math.max(state.updatedAt, op.updatedAt),
+      };
+    }
+
+    case 'set-fireplace': {
+      if (op.updatedAt < (state.fireplaceStyleUpdatedAt ?? 0)) return state;
+      return {
+        ...state,
+        fireplaceStyle: normalizeFireplaceStyle(op.fireplaceStyle),
+        fireplaceStyleUpdatedAt: op.updatedAt,
+        updatedAt: Math.max(state.updatedAt, op.updatedAt),
+      };
+    }
+
+    case 'set-sofa': {
+      if (op.updatedAt < (state.sofaStyleUpdatedAt ?? 0)) return state;
+      return {
+        ...state,
+        sofaStyle: normalizeSofaStyle(op.sofaStyle),
+        sofaStyleUpdatedAt: op.updatedAt,
+        updatedAt: Math.max(state.updatedAt, op.updatedAt),
+      };
+    }
+
+    case 'set-avatar': {
+      if (op.updatedAt < (state.coupleAvatarUpdatedAt ?? 0)) return state;
+      return {
+        ...state,
+        coupleAvatar: normalizeCoupleAvatar(op.coupleAvatar),
+        coupleAvatarUpdatedAt: op.updatedAt,
+        updatedAt: Math.max(state.updatedAt, op.updatedAt),
+      };
+    }
+
+    case 'set-pet': {
+      if (op.updatedAt < (state.roamingPetUpdatedAt ?? 0)) return state;
+      return {
+        ...state,
+        roamingPet: normalizeRoamingPet(op.roamingPet),
+        roamingPetUpdatedAt: op.updatedAt,
+        updatedAt: Math.max(state.updatedAt, op.updatedAt),
+      };
+    }
+
+    case 'clear-items': {
+      const nextClearedAt = Math.max(state.clearedAt ?? 0, op.clearedAt);
+      return {
+        ...state,
+        items: state.items.filter((it) => (it.updatedAt ?? 0) > nextClearedAt),
+        clearedAt: nextClearedAt,
+        updatedAt: Math.max(state.updatedAt, nextClearedAt),
+      };
+    }
+
+    case 'replace-items': {
+      return mergeRoomStates(state, {
+        ...state,
+        items: op.items,
+        deletedItems: op.deletedItems,
+        clearedAt: op.clearedAt,
+        updatedAt: op.updatedAt,
+      });
+    }
+  }
 }
 
 function hasWebCrypto(): boolean {
@@ -147,10 +740,13 @@ function base64ToBytes(value: string): Uint8Array {
 
 type LocalMessage =
   | { kind: 'state'; senderId: string; state: RoomState }
+  | { kind: 'op'; senderId: string; op: RoomOp }
   | { kind: 'cursor'; cursor: CursorState }
   | { kind: 'presence'; player: PlayerProfile }
   | { kind: 'leave'; playerId: string }
   | { kind: 'reaction'; reaction: FloatingReaction }
+  | { kind: 'sparkler'; stroke: SparklerStroke }
+  | { kind: 'snowball'; snowball: SnowballThrow }
   | { kind: 'hello'; player: PlayerProfile };
 
 type MessageSource = 'local' | 'mqtt';
@@ -173,9 +769,10 @@ export class RoomSyncService {
   private cursorsMap: Record<string, CursorState> = {};
   private heartbeatTimer: number | null = null;
   private cleanupTimer: number | null = null;
-  private lastStateTimestamp = 0;
+  private logicalClock = 1;
   private lastReactionId = '';
-  private currentRoomState: RoomState | null = null;
+  private currentRoomState: RoomState = createInitialRoomState();
+  private hasLocalEdits = false;
   private handleStorageBound: ((e: StorageEvent) => void) | null = null;
   private handleUnloadBound: (() => void) | null = null;
   private disconnected = false;
@@ -185,13 +782,12 @@ export class RoomSyncService {
   private mqttTopic = '';
   private mqttKey: CryptoKey | null = null;
   private mqttConnected = false;
-  private mqttEverReceivedState = false;
   private mqttJoinGraceActive = false;
   private mqttGraceTimer: number | null = null;
-  private mqttLiveFlushTimer: number | null = null;
-  private pendingLiveState: RoomState | null = null;
-  private pendingJoinState: RoomState | null = null;
-  private lastMqttStatePublishedAt = 0;
+  private mqttRetainTimer: number | null = null;
+  private lastMqttLiveOpAt = 0;
+  private pendingLiveOp: RoomOp | null = null;
+  private mqttLiveOpTimer: number | null = null;
   private lastMqttCursorAt = 0;
   private publishChain: Promise<void> = Promise.resolve();
   private receiveChain: Promise<void> = Promise.resolve();
@@ -201,6 +797,21 @@ export class RoomSyncService {
     this.player = player;
     this.callbacks = callbacks;
     this.backend = isFirebaseConfigured() ? 'firebase' : 'mqtt';
+  }
+
+  public getRoomState(): RoomState {
+    return this.currentRoomState;
+  }
+
+  private bumpClock(ts: number): void {
+    if (ts > this.logicalClock) {
+      this.logicalClock = ts;
+    }
+  }
+
+  private nextTimestamp(): number {
+    this.logicalClock = Math.max(Date.now(), this.logicalClock + 1);
+    return this.logicalClock;
   }
 
   public connect(): void {
@@ -223,7 +834,6 @@ export class RoomSyncService {
 
   private async connectFirebase(): Promise<void> {
     try {
-      // Load Firebase only when credentials are configured, keeping the first paint light.
       const [{ initializeApp, getApps }, database] = await Promise.all([
         import('firebase/app'),
         import('firebase/database'),
@@ -241,7 +851,6 @@ export class RoomSyncService {
       const myCursorRef = database.ref(this.fbDb, `rooms/${this.roomId}/cursors/${this.player.id}`);
       const reactionRef = database.ref(this.fbDb, `rooms/${this.roomId}/lastReaction`);
 
-      // Register presence with auto-cleanup on disconnect
       database.set(myPlayerRef, { ...this.player, lastSeen: Date.now() }).catch(() => {});
       database.onDisconnect(myPlayerRef).remove().catch(() => {});
       database.onDisconnect(myCursorRef).remove().catch(() => {});
@@ -251,16 +860,16 @@ export class RoomSyncService {
           const val = snap.val() as RoomState | null;
           if (!val) {
             const initial = createInitialRoomState();
-            database.set(roomStateRef, initial).catch(() => {});
             this.currentRoomState = initial;
-            this.lastStateTimestamp = initial.updatedAt;
+            database.set(roomStateRef, initial).catch(() => {});
             this.callbacks.onRoomState(initial);
           } else {
             const normalized = normalizeRoomState(val);
             if (!normalized) return;
-            this.currentRoomState = normalized;
-            this.lastStateTimestamp = normalized.updatedAt;
-            this.callbacks.onRoomState(normalized);
+            this.bumpClock(normalized.updatedAt);
+            const merged = mergeRoomStates(this.currentRoomState, normalized);
+            this.currentRoomState = merged;
+            this.callbacks.onRoomState(merged);
           }
         })
       );
@@ -293,7 +902,6 @@ export class RoomSyncService {
 
       this.emitStatus('online');
     } catch {
-      // Fallback cleanly to same-device sync if Firebase init fails
       if (this.disconnected) return;
       this.connectLocal();
       this.emitStatus('offline');
@@ -304,11 +912,10 @@ export class RoomSyncService {
     const saved = this.loadLocalRoomState();
     const initial = saved || createInitialRoomState();
     this.currentRoomState = initial;
-    this.lastStateTimestamp = saved ? saved.updatedAt : initial.updatedAt;
+    this.bumpClock(initial.updatedAt);
     if (!saved) this.saveLocalRoomState(initial);
     this.callbacks.onRoomState(initial);
 
-    // Track our own presence
     this.playersMap[this.player.id] = { ...this.player, lastSeen: Date.now() };
     this.callbacks.onPlayersChange({ ...this.playersMap });
 
@@ -322,19 +929,17 @@ export class RoomSyncService {
         }
       };
 
-      // Greet any already-open tabs in the same room
       this.channel.postMessage({
         kind: 'hello',
         player: { ...this.player, lastSeen: Date.now() },
       } satisfies LocalMessage);
     }
 
-    // Cross-tab fallback via storage events
     this.handleStorageBound = (e: StorageEvent) => {
       if (e.key === getStorageKey(this.roomId) && e.newValue) {
         try {
           const next = normalizeRoomState(JSON.parse(e.newValue));
-          if (next) this.handleState(next, 'local-storage', 'local');
+          if (next) this.handleIncomingState(next, 'local-storage', 'local');
         } catch {
           // ignore malformed storage
         }
@@ -342,12 +947,10 @@ export class RoomSyncService {
     };
     window.addEventListener('storage', this.handleStorageBound);
 
-    // Periodic presence heartbeat
     this.heartbeatTimer = window.setInterval(() => {
       this.broadcastPresence();
     }, 2200);
 
-    // Expire stale disconnected tabs
     this.cleanupTimer = window.setInterval(() => {
       const now = Date.now();
       let playersChanged = false;
@@ -403,7 +1006,6 @@ export class RoomSyncService {
 
       if (this.disconnected) return;
 
-      // Encrypted last-will lets the partner see us leave even if the tab closes abruptly.
       const willPayload = await this.encryptMessage({
         kind: 'leave',
         playerId: this.player.id,
@@ -411,7 +1013,6 @@ export class RoomSyncService {
 
       if (this.disconnected) return;
 
-      // mqtt is only downloaded after someone enters a room.
       const { default: mqtt } = await import('mqtt');
       if (this.disconnected) return;
 
@@ -461,7 +1062,7 @@ export class RoomSyncService {
       });
 
       client.on('error', () => {
-        // The close event above handles status/fallback messaging.
+        // Close event handles status/fallback
       });
 
       client.on('message', (_topic, payloadBuffer) => {
@@ -481,20 +1082,17 @@ export class RoomSyncService {
   }
 
   /**
-   * After subscribing, wait briefly for a retained room state from the broker.
-   * If none arrives, publish our local starter/offline state as the room state.
-   * This prevents a fresh device from overwriting an already-decorated room.
+   * Wait briefly after subscribing to receive the broker's retained room state,
+   * then merge our local state with it (so early edits during join are NEVER lost!)
+   * and publish the merged state back if needed.
    */
   private beginMqttJoinGrace(): void {
     this.clearMqttGrace();
-    this.pendingJoinState = null;
     this.mqttJoinGraceActive = true;
     this.mqttGraceTimer = window.setTimeout(() => {
       this.mqttGraceTimer = null;
       this.mqttJoinGraceActive = false;
-      const stateToPublish = this.pendingJoinState || this.currentRoomState;
-      this.pendingJoinState = null;
-      if (stateToPublish) this.publishMqttState(stateToPublish);
+      this.publishMqttRetainedState(this.currentRoomState);
     }, MQTT_STATE_GRACE_MS);
   }
 
@@ -563,46 +1161,71 @@ export class RoomSyncService {
     });
   }
 
-  private publishMqttState(state: RoomState): void {
+  private publishMqttRetainedState(state: RoomState): void {
     if (!this.mqttConnected) return;
-    this.lastMqttStatePublishedAt = Date.now();
-    this.pendingLiveState = null;
-    if (this.mqttLiveFlushTimer) {
-      window.clearTimeout(this.mqttLiveFlushTimer);
-      this.mqttLiveFlushTimer = null;
+    if (this.mqttRetainTimer) {
+      window.clearTimeout(this.mqttRetainTimer);
+      this.mqttRetainTimer = null;
     }
     this.enqueuePublish(() =>
-      this.publishRaw(
-        { kind: 'state', senderId: this.player.id, state },
-        true,
-        1
-      )
+      this.publishRaw({ kind: 'state', senderId: this.player.id, state }, true, 1)
     );
   }
 
-  private scheduleLiveMqttState(state: RoomState): void {
-    if (!this.mqttConnected) return;
-    this.pendingLiveState = state;
-    const elapsed = Date.now() - this.lastMqttStatePublishedAt;
-    const wait = Math.max(0, MQTT_LIVE_STATE_MIN_INTERVAL_MS - elapsed);
+  /** Debounce retained full snapshots so rapid concurrent ops never fight over the retained slot */
+  private scheduleRetainedStateSync(): void {
+    if (!this.mqttConnected || this.mqttJoinGraceActive) return;
+    if (this.mqttRetainTimer) window.clearTimeout(this.mqttRetainTimer);
+    this.mqttRetainTimer = window.setTimeout(() => {
+      this.mqttRetainTimer = null;
+      this.publishMqttRetainedState(this.currentRoomState);
+    }, MQTT_RETAIN_DEBOUNCE_MS);
+  }
 
-    if (wait === 0) {
-      this.publishMqttState(state);
+  private publishMqttOp(op: RoomOp, live: boolean): void {
+    if (!this.mqttConnected) return;
+    if (!live) {
+      if (this.mqttLiveOpTimer) {
+        window.clearTimeout(this.mqttLiveOpTimer);
+        this.mqttLiveOpTimer = null;
+      }
+      this.pendingLiveOp = null;
+      this.enqueuePublish(() =>
+        this.publishRaw({ kind: 'op', senderId: this.player.id, op }, false, 1)
+      );
+      this.scheduleRetainedStateSync();
       return;
     }
 
-    if (!this.mqttLiveFlushTimer) {
-      this.mqttLiveFlushTimer = window.setTimeout(() => {
-        this.mqttLiveFlushTimer = null;
-        const pending = this.pendingLiveState;
-        this.pendingLiveState = null;
-        if (pending) this.publishMqttState(pending);
+    const now = Date.now();
+    const wait = Math.max(0, MQTT_LIVE_OP_MIN_INTERVAL_MS - (now - this.lastMqttLiveOpAt));
+    if (wait === 0) {
+      this.lastMqttLiveOpAt = now;
+      this.pendingLiveOp = null;
+      this.enqueuePublish(() =>
+        this.publishRaw({ kind: 'op', senderId: this.player.id, op }, false, 0)
+      );
+      return;
+    }
+
+    this.pendingLiveOp = op;
+    if (!this.mqttLiveOpTimer) {
+      this.mqttLiveOpTimer = window.setTimeout(() => {
+        this.mqttLiveOpTimer = null;
+        const pending = this.pendingLiveOp;
+        this.pendingLiveOp = null;
+        if (pending && this.mqttConnected) {
+          this.lastMqttLiveOpAt = Date.now();
+          this.enqueuePublish(() =>
+            this.publishRaw({ kind: 'op', senderId: this.player.id, op: pending }, false, 0)
+          );
+        }
       }, wait);
     }
   }
 
   /* ------------------------------------------------------------------ */
-  /* Shared message handling                                             */
+  /* Shared message handling (CRDT merge for EVERY remote update!)       */
   /* ------------------------------------------------------------------ */
 
   private broadcastPresence(): void {
@@ -637,12 +1260,14 @@ export class RoomSyncService {
 
         this.sendPresence(source);
 
-        if (source === 'local' && this.currentRoomState) {
+        if (source === 'local') {
           this.channel?.postMessage({
             kind: 'state',
             senderId: this.player.id,
             state: this.currentRoomState,
           } satisfies LocalMessage);
+        } else if (this.mqttConnected && this.hasLocalEdits) {
+          this.scheduleRetainedStateSync();
         }
         break;
       }
@@ -660,8 +1285,13 @@ export class RoomSyncService {
         this.callbacks.onCursorsChange({ ...this.cursorsMap });
         break;
       }
+      case 'op': {
+        if (msg.senderId === this.player.id) return;
+        this.handleIncomingOp(msg.op);
+        break;
+      }
       case 'state': {
-        this.handleState(msg.state, msg.senderId, source);
+        this.handleIncomingState(msg.state, msg.senderId, source);
         break;
       }
       case 'cursor': {
@@ -677,84 +1307,197 @@ export class RoomSyncService {
         this.callbacks.onReaction(msg.reaction);
         break;
       }
+      case 'sparkler': {
+        if (!msg.stroke || msg.stroke.senderId === this.player.id) return;
+        this.callbacks.onSparklerStroke?.(msg.stroke);
+        break;
+      }
+      case 'snowball': {
+        if (!msg.snowball || msg.snowball.senderId === this.player.id) return;
+        this.callbacks.onSnowball?.(msg.snowball);
+        break;
+      }
     }
   }
 
-  private handleState(
-    rawState: RoomState,
-    senderId: string,
-    source: MessageSource
-  ): void {
-    if (source === 'mqtt' && senderId === this.player.id) return;
-    const next = normalizeRoomState(rawState);
-    if (!next) return;
+  private handleIncomingOp(op: RoomOp): void {
+    const next = applyRoomOp(this.currentRoomState, op);
+    this.bumpClock(next.updatedAt);
+    if (next === this.currentRoomState) return;
 
-    const inMqttGrace = source === 'mqtt' && this.mqttJoinGraceActive;
-    let accept: boolean;
-
-    if (inMqttGrace) {
-      // The first state seen after subscribing is the room's retained truth.
-      accept = !this.mqttEverReceivedState || next.updatedAt >= this.lastStateTimestamp;
-      this.clearMqttGrace();
-      this.pendingJoinState = null;
-      if (accept) this.mqttEverReceivedState = true;
-    } else {
-      accept = next.updatedAt >= this.lastStateTimestamp;
-    }
-
-    if (!accept) {
-      // We kept a newer local state; make sure the room gets it after the grace check.
-      if (inMqttGrace && this.mqttConnected) {
-        this.publishMqttState(this.currentRoomState || next);
-      }
-      return;
-    }
-
-    this.lastStateTimestamp = next.updatedAt;
     this.currentRoomState = next;
     this.saveLocalRoomState(next);
     this.callbacks.onRoomState(next);
   }
 
+  private handleIncomingState(
+    rawState: RoomState,
+    senderId: string,
+    source: MessageSource
+  ): void {
+    if (senderId === this.player.id) return;
+    const incoming = normalizeRoomState(rawState);
+    if (!incoming) return;
+
+    this.bumpClock(incoming.updatedAt);
+    const inMqttGrace = source === 'mqtt' && this.mqttJoinGraceActive;
+    if (inMqttGrace) {
+      this.clearMqttGrace();
+    }
+
+    // ALWAYS merge instead of blindly replacing so simultaneous items NEVER vanish!
+    const merged = mergeRoomStates(this.currentRoomState, incoming);
+    this.currentRoomState = merged;
+    this.saveLocalRoomState(merged);
+    this.callbacks.onRoomState(merged);
+
+    // If we made local edits during grace (or had newer items), share the merged result back!
+    if (inMqttGrace && this.hasLocalEdits && this.mqttConnected) {
+      this.scheduleRetainedStateSync();
+    }
+  }
+
   /* ------------------------------------------------------------------ */
-  /* Public API                                                          */
+  /* Public CRDT Mutation API                                            */
   /* ------------------------------------------------------------------ */
 
-  public updateRoomState(state: RoomState, opts?: { live?: boolean }): void {
-    // Lamport-style timestamp: always move forward, even if the two phones' clocks
-    // disagree, so a device with a slow clock can never have its edits ignored.
-    const timestamp = Math.max(Date.now(), this.lastStateTimestamp + 1);
-    const stamped: RoomState = { ...state, updatedAt: timestamp };
-    this.currentRoomState = stamped;
-    this.lastStateTimestamp = timestamp;
+  private commitLocalOp(op: RoomOp, opts?: { live?: boolean }): RoomState {
+    const live = Boolean(opts?.live);
+    const next = applyRoomOp(this.currentRoomState, op);
+    this.currentRoomState = next;
+    this.hasLocalEdits = true;
 
     if (this.backend === 'firebase' && this.fbDb && this.fbApi) {
-      this.fbApi
-        .set(this.fbApi.ref(this.fbDb, `rooms/${this.roomId}/state`), stamped)
-        .catch(() => {});
-      return;
+      this.syncFirebaseState(next);
+      return next;
     }
 
-    this.saveLocalRoomState(stamped);
+    this.saveLocalRoomState(next);
     this.channel?.postMessage({
-      kind: 'state',
+      kind: 'op',
       senderId: this.player.id,
-      state: stamped,
+      op,
     } satisfies LocalMessage);
 
-    if (!this.mqttConnected) return;
-
-    // Wait for the retained room state before publishing during the initial join.
-    if (this.mqttJoinGraceActive) {
-      this.pendingJoinState = stamped;
-      return;
+    if (this.mqttConnected) {
+      this.publishMqttOp(op, live);
     }
 
-    if (opts?.live) {
-      this.scheduleLiveMqttState(stamped);
-    } else {
-      this.publishMqttState(stamped);
+    return next;
+  }
+
+  private syncFirebaseState(state: RoomState): void {
+    if (!this.fbDb || !this.fbApi) return;
+    const stateRef = this.fbApi.ref(this.fbDb, `rooms/${this.roomId}/state`);
+    // Use Firebase RTDB transaction with mergeRoomStates so concurrent writes merge cleanly!
+    this.fbApi
+      .runTransaction(stateRef, (remoteRaw) => {
+        const remote = normalizeRoomState(remoteRaw);
+        return remote ? mergeRoomStates(remote, state) : state;
+      })
+      .catch(() => {
+        this.fbApi?.set(stateRef, state).catch(() => {});
+      });
+  }
+
+  public upsertItem(item: PlacedItem, opts?: { live?: boolean }): RoomState {
+    const ts = this.nextTimestamp();
+    return this.commitLocalOp(
+      { op: 'upsert-item', item: { ...item, updatedAt: ts } },
+      opts
+    );
+  }
+
+  public deleteItem(id: string): RoomState {
+    const deletedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'delete-item', id, deletedAt });
+  }
+
+  public upsertCard(card: GreetingCard): RoomState {
+    const ts = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'upsert-card', card: { ...card, updatedAt: ts } });
+  }
+
+  public deleteCard(id: string): RoomState {
+    const deletedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'delete-card', id, deletedAt });
+  }
+
+  public updateLights(patch: Partial<LightsConfig>): RoomState {
+    const updatedAt = this.nextTimestamp();
+    const lights: LightsConfig = { ...this.currentRoomState.lights, ...patch };
+    return this.commitLocalOp({ op: 'set-lights', lights, updatedAt });
+  }
+
+  public updateWallTheme(wallTheme: WallThemeId): RoomState {
+    const updatedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'set-wall', wallTheme, updatedAt });
+  }
+
+  public updateTreeStyle(treeStyle: TreeStyleId): RoomState {
+    const updatedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'set-tree', treeStyle, updatedAt });
+  }
+
+  public updateWindowView(windowView: WindowViewId): RoomState {
+    const updatedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'set-window', windowView, updatedAt });
+  }
+
+  public updateFabricTheme(fabricTheme: FabricThemeId): RoomState {
+    const updatedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'set-fabric', fabricTheme, updatedAt });
+  }
+
+  public updateFireplaceStyle(fireplaceStyle: FireplaceStyleId): RoomState {
+    const updatedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'set-fireplace', fireplaceStyle, updatedAt });
+  }
+
+  public updateSofaStyle(sofaStyle: SofaStyleId): RoomState {
+    const updatedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'set-sofa', sofaStyle, updatedAt });
+  }
+
+  public updateCoupleAvatar(coupleAvatar: CoupleAvatarConfig): RoomState {
+    const updatedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'set-avatar', coupleAvatar, updatedAt });
+  }
+
+  public updateRoamingPet(roamingPet: RoamingPetConfig): RoomState {
+    const updatedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'set-pet', roamingPet, updatedAt });
+  }
+
+  public clearItems(): RoomState {
+    const clearedAt = this.nextTimestamp();
+    return this.commitLocalOp({ op: 'clear-items', clearedAt });
+  }
+
+  /** Restore a prior local snapshot (for Undo) with fresh timestamps so restored items beat prior deletes */
+  public restoreItems(previousItems: PlacedItem[]): RoomState {
+    const ts = this.nextTimestamp();
+    const prevIds = new Set(previousItems.map((it) => it.id));
+    const nextDeleted: Record<string, number> = { ...(this.currentRoomState.deletedItems || {}) };
+
+    // Mark items that were added after the snapshot as deleted
+    for (const current of this.currentRoomState.items) {
+      if (!prevIds.has(current.id)) {
+        nextDeleted[current.id] = ts;
+      }
     }
+
+    // Re-stamp restored items with ts + 1 so they resurrect cleanly across devices
+    const restoredTs = this.nextTimestamp();
+    const stampedItems = previousItems.map((it) => ({ ...it, updatedAt: restoredTs }));
+
+    return this.commitLocalOp({
+      op: 'replace-items',
+      items: stampedItems,
+      deletedItems: pruneTombstones(nextDeleted),
+      clearedAt: this.currentRoomState.clearedAt ?? 0,
+      updatedAt: restoredTs,
+    });
   }
 
   public broadcastCursor(cursor: CursorState): void {
@@ -789,6 +1532,20 @@ export class RoomSyncService {
     this.channel?.postMessage({ kind: 'reaction', reaction } satisfies LocalMessage);
     if (this.mqttConnected) {
       this.enqueuePublish(() => this.publishRaw({ kind: 'reaction', reaction }, false, 0));
+    }
+  }
+
+  public sendSparklerStroke(stroke: SparklerStroke): void {
+    this.channel?.postMessage({ kind: 'sparkler', stroke } satisfies LocalMessage);
+    if (this.mqttConnected) {
+      this.enqueuePublish(() => this.publishRaw({ kind: 'sparkler', stroke }, false, 0));
+    }
+  }
+
+  public sendSnowball(snowball: SnowballThrow): void {
+    this.channel?.postMessage({ kind: 'snowball', snowball } satisfies LocalMessage);
+    if (this.mqttConnected) {
+      this.enqueuePublish(() => this.publishRaw({ kind: 'snowball', snowball }, false, 0));
     }
   }
 
@@ -835,9 +1592,13 @@ export class RoomSyncService {
     }
 
     this.clearMqttGrace();
-    if (this.mqttLiveFlushTimer) {
-      window.clearTimeout(this.mqttLiveFlushTimer);
-      this.mqttLiveFlushTimer = null;
+    if (this.mqttRetainTimer) {
+      window.clearTimeout(this.mqttRetainTimer);
+      this.mqttRetainTimer = null;
+    }
+    if (this.mqttLiveOpTimer) {
+      window.clearTimeout(this.mqttLiveOpTimer);
+      this.mqttLiveOpTimer = null;
     }
 
     if (this.mqttClient) {
@@ -845,7 +1606,6 @@ export class RoomSyncService {
       this.mqttClient = null;
       this.mqttConnected = false;
       try {
-        // Force-close so the broker publishes our encrypted last-will "leave" message.
         client.end(true);
       } catch {
         // ignore

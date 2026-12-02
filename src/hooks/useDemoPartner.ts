@@ -22,15 +22,15 @@ interface UseDemoPartnerOptions {
 }
 
 const DEMO_PLAN: Array<{ type: ItemType; x: number; y: number; scale?: number; rot?: number }> = [
-  { type: 'gingerbread', x: 52, y: 31, scale: 0.95, rot: 7 },
-  { type: 'candy-cane', x: 39, y: 43, scale: 0.92, rot: -12 },
-  { type: 'mini-snowman', x: 58, y: 54, scale: 0.95, rot: 5 },
-  { type: 'mini-teddy', x: 48, y: 61, scale: 0.95, rot: -4 },
-  { type: 'gift-gold', x: 60.5, y: 81.5, scale: 0.98, rot: 3 },
+  { type: 'santa-ornament', x: 52, y: 31, scale: 0.95, rot: 7 },
+  { type: 'reindeer-ornament', x: 39, y: 43, scale: 0.95, rot: -10 },
+  { type: 'penguin-ornament', x: 58, y: 54, scale: 0.95, rot: 5 },
+  { type: 'sleeping-cat', x: 26, y: 84, scale: 1.0, rot: 0 },
+  { type: 'gingerbread-house', x: 11, y: 44.5, scale: 0.9, rot: 0 },
   { type: 'stocking-patterned', x: 17.5, y: 55.5, scale: 0.95, rot: 2 },
-  { type: 'scented-candle', x: 9.5, y: 45.8, scale: 0.9, rot: 0 },
-  { type: 'bauble-red-stripe', x: 36, y: 63, scale: 0.92, rot: -6 },
-  { type: 'gift-green', x: 48.5, y: 84.5, scale: 0.94, rot: -2 },
+  { type: 'cozy-corgi', x: 67, y: 83, scale: 0.96, rot: 0 },
+  { type: 'bauble-heart', x: 36, y: 63, scale: 0.95, rot: -6 },
+  { type: 'mini-train', x: 48.5, y: 85.5, scale: 0.96, rot: -2 },
   { type: 'festive-cushion', x: 84, y: 71, scale: 1.0, rot: -8 },
 ];
 

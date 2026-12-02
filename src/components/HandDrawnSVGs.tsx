@@ -1,5 +1,6 @@
 import React, { useId } from 'react';
 import { CardSticker, ItemType } from '../types';
+import { ExtraDecorSVG } from './ExtraDecorSVGs';
 
 const INK = '#2C1E16';
 
@@ -877,6 +878,16 @@ export const DecorationSVG: React.FC<DecorationSVGProps> = React.memo(
             <circle cx="15" cy="76" r="4" fill="#FFD166" stroke={INK} strokeWidth="2" />
             <circle cx="83" cy="76" r="4" fill="#FFD166" stroke={INK} strokeWidth="2" />
           </svg>
+        );
+
+      default:
+        return (
+          <ExtraDecorSVG
+            type={type}
+            uid={uid}
+            className={className}
+            photoDataUrl={photoDataUrl}
+          />
         );
     }
   }
